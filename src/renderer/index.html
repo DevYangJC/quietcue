@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: mediastream:" />
+  <title>QuietCue</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="titlebar">
+    <div class="status" id="statusPill" title="监听状态">
+      <span class="dot" id="statusDot"></span><span id="statusText">未监听</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="assist" role="tab">助手</button>
+      <button class="tab" data-tab="prompter" role="tab">提词</button>
+      <button class="tab" data-tab="settings" role="tab">设置</button>
+    </nav>
+    <div class="win-actions">
+      <span class="badge" id="ghostBadge" hidden title="鼠标穿透中，按快捷键恢复">穿透</span>
+      <span class="badge warn" id="unprotectedBadge" hidden title="防录屏已关闭">未防录屏</span>
+      <button class="icon-btn" id="btnHide" title="隐藏窗口">
+        <svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- 助手 -->
+  <main class="panel active" id="panel-assist">
+    <section class="answer" id="answerBox">
+      <div class="answer-body" id="answerBody">
+        <div class="empty-hint" id="answerEmpty">
+          <p class="lead">开始监听后，对方提问时这里会自动给出回答建议。</p>
+          <p>也可以随时按 <kbd id="kbdAsk">⌘⇧↵</kbd> 手动生成，或在下方输入问题。</p>
+        </div>
+      </div>
+      <div class="answer-foot">
+        <span class="answer-meta" id="answerMeta"></span>
+        <div class="answer-nav">
+          <button class="mini" id="btnPrev" title="上一条">‹</button>
+          <span id="answerIndex"></span>
+          <button class="mini" id="btnNext" title="下一条">›</button>
+          <button class="mini" id="btnCopy" title="复制回答">复制</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="controls">
+      <button class="btn primary" id="btnListen"><span class="rec"></span><span id="btnListenText">开始监听</span></button>
+      <button class="btn" id="btnAsk">生成回答</button>
+      <label class="switch" title="对方说完一个问题后自动生成">
+        <input type="checkbox" id="autoAnswer" /><span class="track"></span><span>自动</span>
+      </label>
+    </section>
+
+    <section class="transcript">
+      <div class="transcript-head">
+        <div class="meters">
+          <span class="meter-label them">对方</span><span class="meter"><i id="meterThem"></i></span>
+          <span class="meter-label me">我</span><span class="meter"><i id="meterMe"></i></span>
+        </div>
+        <button class="link" id="btnClear">清空</button>
+      </div>
+      <div class="transcript-body" id="transcriptBody">
+        <div class="empty-hint small" id="transcriptEmpty">实时转写会显示在这里</div>
+      </div>
+    </section>
+
+    <section class="composer">
+      <input id="askInput" type="text" placeholder="输入问题，回车问 AI…" autocomplete="off" />
+    </section>
+    <div class="statusbar" id="statusbar" hidden></div>
+  </main>
+
+  <!-- 提词 -->
+  <main class="panel" id="panel-prompter">
+    <div class="prompter-toolbar">
+      <button class="btn small" id="btnPrompterEdit">编辑</button>
+      <button class="btn small primary" id="btnPrompterPlay">开始滚动</button>
+      <label class="range">速度<input type="range" id="prompterSpeed" min="5" max="120" step="1" /></label>
+      <label class="range">字号<input type="range" id="prompterFont" min="16" max="56" step="1" /></label>
+      <button class="mini" id="btnPrompterTop" title="回到开头">⤒</button>
+    </div>
+    <div class="prompter-stage" id="prompterStage">
+      <div class="guide"></div>
+      <div class="prompter-view" id="prompterView"></div>
+      <textarea class="prompter-edit" id="prompterEdit" placeholder="把讲稿或要点粘贴到这里…" hidden></textarea>
+    </div>
+  </main>
+
+  <!-- 设置 -->
+  <main class="panel" id="panel-settings">
+    <form class="settings" id="settingsForm" autocomplete="off">
+      <fieldset>
+        <legend>DeepSeek</legend>
+        <p class="hint warn" id="secretWarning" hidden></p>
+        <label class="field">
+          <span>API Key</span>
+          <div class="secret">
+            <input type="password" name="deepseekKey" placeholder="sk-…" spellcheck="false" />
+            <button type="button" class="mini reveal" data-for="deepseekKey">显示</button>
+          </div>
+        </label>
+        <div class="row2">
+          <label class="field">
+            <span>模型</span>
+            <input name="chatModel" list="modelList" spellcheck="false" />
+            <datalist id="modelList">
+              <option value="deepseek-flash"></option>
+              <option value="deepseek-v4-pro"></option>
+            </datalist>
+          </label>
+          <label class="check inline"><input type="checkbox" name="thinking" /><span>思考模式（更准，但慢几秒）</span></label>
+        </div>
+        <details>
+          <summary>高级</summary>
+          <label class="field"><span>Base URL</span><input name="deepseekBaseUrl" spellcheck="false" /></label>
+        </details>
+        <div class="test-row">
+          <button type="button" class="btn small" id="btnTestDeepseek">测试连接</button>
+          <span class="test-result" id="testDeepseekResult"></span>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>语音转写</legend>
+        <label class="field">
+          <span>转写服务</span>
+          <select name="asrProvider">
+            <option value="deepseek">DeepSeek 语音识别（用上面同一个 Key）</option>
+            <option value="openai">OpenAI 兼容接口（硅基流动 / OpenAI / Groq 等）</option>
+          </select>
+        </label>
+        <div id="asrOpenaiFields">
+          <label class="field"><span>Base URL</span><input name="asrBaseUrl" spellcheck="false" placeholder="https://api.siliconflow.cn/v1" /></label>
+          <label class="field">
+            <span>API Key</span>
+            <div class="secret">
+              <input type="password" name="asrKey" spellcheck="false" />
+              <button type="button" class="mini reveal" data-for="asrKey">显示</button>
+            </div>
+          </label>
+          <div class="row2">
+            <label class="field"><span>模型</span><input name="asrModel" spellcheck="false" placeholder="FunAudioLLM/SenseVoiceSmall" /></label>
+            <label class="field"><span>语言（可空）</span><input name="asrLanguage" spellcheck="false" placeholder="zh" /></label>
+          </div>
+        </div>
+        <div class="test-row">
+          <button type="button" class="btn small" id="btnTestAsr">测试转写接口</button>
+          <span class="test-result" id="testAsrResult"></span>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>声音来源</legend>
+        <label class="check"><input type="checkbox" name="captureSystem" /><span>系统声音（对方说的话）</span></label>
+        <p class="hint win-only">Windows 只采集"默认播放设备"的声音；会议软件请输出到默认扬声器 / 耳机。</p>
+        <label class="check"><input type="checkbox" name="captureMic" /><span>麦克风（我说的话）</span></label>
+        <label class="field">
+          <span>麦克风设备</span>
+          <select name="micDeviceId" id="micSelect"><option value="default">系统默认</option></select>
+        </label>
+        <label class="field">
+          <span>断句灵敏度 <em id="sensValue"></em></span>
+          <input type="range" name="vadSensitivity" min="0" max="1" step="0.05" />
+        </label>
+        <p class="hint">外放时麦克风会收进对方的声音，已做去重；戴耳机效果最好。</p>
+        <div class="perm" id="permBox" hidden>
+          <div class="perm-row"><span>麦克风权限</span><b id="permMic"></b><button type="button" class="mini" data-perm="mic">打开系统设置</button></div>
+          <div class="perm-row"><span>屏幕与系统录音权限</span><b id="permScreen"></b><button type="button" class="mini" data-perm="screen">打开系统设置</button></div>
+          <p class="hint">macOS 抓系统声音要用"屏幕与系统录音"权限。授权后需要重启本应用。<button type="button" class="link" id="btnRelaunch">立即重启</button></p>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>回答</legend>
+        <label class="check"><input type="checkbox" name="autoAnswer" /><span>对方提问后自动生成回答</span></label>
+        <label class="field">
+          <span>背景资料（简历、产品资料、讲稿要点…）</span>
+          <textarea name="context" rows="5" placeholder="AI 回答时会优先参考这里的内容"></textarea>
+        </label>
+        <label class="field">
+          <span>额外要求</span>
+          <textarea name="customPrompt" rows="2" placeholder="例如：回答控制在三句话以内；语气正式一点"></textarea>
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>窗口</legend>
+        <label class="check"><input type="checkbox" name="contentProtection" /><span>防录屏（共享屏幕、截图时看不到本窗口）</span></label>
+        <p class="hint" id="protectHint"></p>
+        <label class="check mac-only"><input type="checkbox" name="hideDockIcon" /><span>隐藏程序坞图标（关闭后不能盖在全屏应用上）</span></label>
+        <label class="field">
+          <span>不透明度 <em id="opacityValue"></em></span>
+          <input type="range" name="opacity" min="0.3" max="1" step="0.02" />
+        </label>
+        <label class="field">
+          <span>回答字号 <em id="fontValue"></em></span>
+          <input type="range" name="fontSize" min="12" max="24" step="1" />
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>快捷键</legend>
+        <div class="shortcuts" id="shortcutList"></div>
+        <p class="hint">格式如 CommandOrControl+Shift+Enter。留空表示不用。</p>
+      </fieldset>
+
+      <div class="settings-foot">
+        <span class="saved" id="savedTip">已自动保存</span>
+        <button type="button" class="btn small danger" id="btnQuit">退出 QuietCue</button>
+      </div>
+    </form>
+  </main>
+
+  <script src="../lib/segmenter.js"></script>
+  <script src="../lib/wav.js"></script>
+  <script src="../lib/text.js"></script>
+  <script src="audio.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,931 @@
+'use strict';
+
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const { fileURLToPath } = require('url');
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  desktopCapturer,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  net,
+  safeStorage,
+  screen,
+  session,
+  shell,
+  systemPreferences,
+} = require('electron');
+const { createSSEParser } = require('./lib/sse');
+const { buildMessages } = require('./lib/prompt');
+
+const IS_MAC = process.platform === 'darwin';
+const IS_WIN = process.platform === 'win32';
+
+// 测试 / 调试用的环境变量只在开发模式（未打包，或显式 QC_DEV=1）下生效
+const DEV = !app.isPackaged || process.env.QC_DEV === '1';
+const devEnv = (k) => (DEV ? process.env[k] : undefined);
+
+if (process.env.QC_USER_DATA) app.setPath('userData', process.env.QC_USER_DATA);
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+const DEFAULT_SHORTCUTS = {
+  toggleWindow: 'CommandOrControl+\\',
+  ask: 'CommandOrControl+Shift+Enter',
+  clickThrough: 'CommandOrControl+Shift+\\',
+  listen: 'CommandOrControl+Alt+L',
+  // Windows 上 Ctrl+Alt+方向键常被显卡驱动占用（旋转屏幕），改用 PageUp/PageDown
+  scrollUp: IS_WIN ? 'Control+Alt+PageUp' : 'CommandOrControl+Alt+Up',
+  scrollDown: IS_WIN ? 'Control+Alt+PageDown' : 'CommandOrControl+Alt+Down',
+  prompterPlay: 'CommandOrControl+Alt+P',
+};
+
+const SHORTCUT_NAMES = {
+  toggleWindow: '显示 / 隐藏窗口',
+  ask: '生成回答',
+  clickThrough: '鼠标穿透',
+  listen: '开始 / 停止监听',
+  scrollUp: '向上滚动',
+  scrollDown: '向下滚动',
+  prompterPlay: '提词滚动',
+};
+
+const DEFAULTS = {
+  deepseekKey: '',
+  deepseekBaseUrl: 'https://api.deepseek.com',
+  chatModel: 'deepseek-flash',
+  thinking: false,
+  asrProvider: 'deepseek', // deepseek | openai
+  asrBaseUrl: 'https://api.siliconflow.cn/v1',
+  asrKey: '',
+  asrModel: 'FunAudioLLM/SenseVoiceSmall',
+  asrLanguage: '',
+  captureSystem: true,
+  captureMic: true,
+  micDeviceId: 'default',
+  vadSensitivity: 0.5,
+  autoAnswer: true,
+  context: '',
+  customPrompt: '',
+  opacity: 0.94,
+  fontSize: 15,
+  contentProtection: true,
+  hideDockIcon: true,
+  macAudioBackend: 'sck', // sck | catap（改了要重启）
+  prompterText: '',
+  prompterSpeed: 30,
+  prompterFontSize: 28,
+  bounds: null,
+  shortcuts: { ...DEFAULT_SHORTCUTS },
+};
+
+const SECRET_KEYS = ['deepseekKey', 'asrKey'];
+const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
+const secretErrors = new Set();
+let secretsPlaintext = false;
+
+function encryptSecret(value) {
+  if (!value) return '';
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      secretsPlaintext = false;
+      return 'enc:' + safeStorage.encryptString(value).toString('base64');
+    }
+  } catch (_) {
+    /* 退回明文 */
+  }
+  secretsPlaintext = true;
+  return 'raw:' + value;
+}
+
+function decryptSecret(key, stored) {
+  if (!stored) return '';
+  if (stored.startsWith('enc:')) {
+    try {
+      const v = safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'));
+      secretErrors.delete(key);
+      return v;
+    } catch (_) {
+      secretErrors.add(key);
+      return '';
+    }
+  }
+  if (stored.startsWith('raw:')) return stored.slice(4);
+  return stored;
+}
+
+function loadSettings() {
+  let raw = {};
+  try {
+    raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+  } catch (_) {
+    raw = {};
+  }
+  return { ...DEFAULTS, ...raw, shortcuts: { ...DEFAULT_SHORTCUTS, ...(raw && typeof raw.shortcuts === 'object' ? raw.shortcuts : {}) } };
+}
+
+let settings = loadSettings();
+
+function getSecret(key) {
+  return decryptSecret(key, settings[key]);
+}
+
+// 先写临时文件再改名，避免写到一半崩溃把整份设置（含密钥）弄坏
+function saveSettings() {
+  try {
+    fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
+    const tmp = SETTINGS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2));
+    fs.renameSync(tmp, SETTINGS_FILE);
+  } catch (err) {
+    console.error('保存设置失败', err);
+  }
+}
+
+function publicSettings() {
+  const out = { ...settings, shortcuts: { ...settings.shortcuts } };
+  for (const k of SECRET_KEYS) out[k] = getSecret(k);
+  delete out.bounds;
+  out.platform = process.platform;
+  out.defaultShortcuts = DEFAULT_SHORTCUTS;
+  out.protectionForced = devEnv('QC_NO_PROTECT') === '1';
+  out.secretWarning = secretErrors.size
+    ? '已保存的 API Key 无法解密（常见于重新安装或升级后，钥匙串授权被拒绝），请重新填写。'
+    : secretsPlaintext
+      ? '系统不支持加密存储，API Key 以明文保存在本机设置文件里。'
+      : '';
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// macOS 系统声音：让 Chromium 通过 ScreenCaptureKit / Core Audio Tap 抓系统音频
+// （必须在 app ready 之前追加开关）
+// ---------------------------------------------------------------------------
+
+if (IS_MAC) {
+  const existing = app.commandLine.getSwitchValue('enable-features');
+  const flags = ['MacLoopbackAudioForScreenShare'];
+  flags.push(settings.macAudioBackend === 'catap' ? 'MacCatapSystemAudioLoopbackCapture' : 'MacSckSystemAudioLoopbackOverride');
+  app.commandLine.appendSwitch('enable-features', [existing, ...flags].filter(Boolean).join(','));
+}
+
+const gotLock = devEnv('QC_SNAPSHOT') ? true : app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+
+// ---------------------------------------------------------------------------
+// 只信任本应用自己的页面
+// ---------------------------------------------------------------------------
+
+const RENDERER_DIR = path.join(__dirname, 'renderer');
+
+function isAppUrl(u) {
+  if (!u || !String(u).startsWith('file:')) return false;
+  try {
+    let p = fileURLToPath(u);
+    let dir = RENDERER_DIR;
+    if (IS_WIN) {
+      p = p.toLowerCase();
+      dir = dir.toLowerCase();
+    }
+    return p.startsWith(dir + path.sep);
+  } catch (_) {
+    return false;
+  }
+}
+
+function fromApp(e) {
+  return Boolean(e && e.senderFrame && isAppUrl(e.senderFrame.url));
+}
+
+// 所有 IPC 都校验来源页面
+function handle(channel, fn) {
+  ipcMain.handle(channel, (e, ...args) => {
+    if (!fromApp(e)) throw new Error('forbidden');
+    return fn(e, ...args);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 窗口
+// ---------------------------------------------------------------------------
+
+let win = null;
+let tray = null;
+let clickThrough = false;
+let quitting = false;
+const shortcutErrors = {};
+
+function defaultBounds() {
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = 440;
+  const height = 640;
+  return { width, height, x: area.x + area.width - width - 24, y: area.y + 48 };
+}
+
+function boundsVisible(b) {
+  if (!b || typeof b !== 'object') return false;
+  return screen.getAllDisplays().some((d) => {
+    const a = d.workArea;
+    return b.x < a.x + a.width - 40 && b.x + b.width > a.x + 40 && b.y >= a.y - 10 && b.y < a.y + a.height - 40;
+  });
+}
+
+function applyProtection() {
+  if (!win) return;
+  win.setContentProtection(Boolean(settings.contentProtection) && devEnv('QC_NO_PROTECT') !== '1');
+}
+
+function applyDock() {
+  if (!IS_MAC || !app.dock) return;
+  if (settings.hideDockIcon) app.dock.hide();
+  else app.dock.show();
+}
+
+function createWindow() {
+  let bounds = boundsVisible(settings.bounds) ? settings.bounds : defaultBounds();
+  if (devEnv('QC_POS')) {
+    const [x, y] = devEnv('QC_POS').split(',').map(Number);
+    bounds = { ...bounds, x, y };
+  }
+  if (devEnv('QC_SIZE')) {
+    const [width, height] = devEnv('QC_SIZE').split(',').map(Number);
+    bounds = { ...bounds, width, height };
+  }
+
+  win = new BrowserWindow({
+    ...bounds,
+    minWidth: 320,
+    minHeight: 260,
+    frame: false,
+    transparent: false,
+    backgroundColor: '#15171c',
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    hasShadow: true,
+    show: false,
+    title: 'QuietCue',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  applyProtection();
+  win.setAlwaysOnTop(true, 'screen-saver');
+  // 显示 Dock 图标时无法盖在其他应用的全屏空间上（macOS 限制），设置页有说明
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  if (IS_MAC && typeof win.setHiddenInMissionControl === 'function') win.setHiddenInMissionControl(true);
+  win.setOpacity(Math.min(1, Math.max(0.3, Number(settings.opacity) || 0.94)));
+
+  // 不允许页面跳走或弹新窗口（比如把文件、链接拖进窗口）
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!isAppUrl(url)) e.preventDefault();
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  const query = {};
+  if (devEnv('QC_TAB')) query.tab = devEnv('QC_TAB');
+  if (devEnv('QC_DEMO')) query.demo = devEnv('QC_DEMO');
+  win.loadFile(path.join(RENDERER_DIR, 'index.html'), { query });
+
+  win.once('ready-to-show', () => {
+    if (devEnv('QC_SNAPSHOT')) win.showInactive();
+    else win.show();
+  });
+  win.on('show', updateTrayMenu);
+  win.on('hide', updateTrayMenu);
+
+  let saveTimer = null;
+  const rememberBounds = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      settings.bounds = win.getBounds();
+      saveSettings();
+    }, 500);
+  };
+  win.on('moved', rememberBounds);
+  win.on('resized', rememberBounds);
+  win.on('close', (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+
+  // 端到端测试：把一段音频当成"系统声音"喂给渲染进程，走完整的断句 → 转写 → 回答流程
+  if (devEnv('QC_TEST_AUDIO')) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(() => {
+        const bytes = fs.readFileSync(devEnv('QC_TEST_AUDIO'));
+        sendToRenderer('test:audio', new Uint8Array(bytes));
+      }, 800);
+    });
+  }
+
+  if (devEnv('QC_SNAPSHOT')) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(async () => {
+        const img = await win.webContents.capturePage();
+        fs.writeFileSync(devEnv('QC_SNAPSHOT'), img.toPNG());
+        if (!devEnv('QC_KEEP_OPEN')) quitApp();
+      }, Number(devEnv('QC_SNAPSHOT_DELAY') || 1500));
+    });
+  }
+}
+
+// focus=false 时不抢会议软件的焦点
+function showWindow(focus) {
+  if (!win) return;
+  if (IS_MAC && typeof app.show === 'function') app.show();
+  if (focus) win.show();
+  else win.showInactive();
+}
+
+function toggleWindow() {
+  if (!win) return;
+  if (win.isVisible()) win.hide();
+  else showWindow(false);
+}
+
+function revealWindow() {
+  showWindow(true);
+  setClickThrough(false);
+}
+
+function setClickThrough(on) {
+  clickThrough = on;
+  if (win) win.setIgnoreMouseEvents(on, { forward: true });
+  sendState();
+  updateTrayMenu();
+}
+
+function sendToRenderer(channel, payload) {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function sendState() {
+  sendToRenderer('app:state', { clickThrough, shortcutErrors: { ...shortcutErrors } });
+}
+
+// 以"用户手势"身份在页面里执行动作：getDisplayMedia（抓系统声音）要求有用户手势，
+// 全局快捷键、托盘菜单触发时页面本身没有点击，所以用 executeJavaScript(..., true)。
+function runShortcut(action) {
+  if (!win || win.isDestroyed()) return;
+  const code = `window.__qcShortcut && window.__qcShortcut(${JSON.stringify(action)})`;
+  win.webContents.executeJavaScript(code, true).catch((err) => console.error('快捷键执行失败', err));
+}
+
+// ---------------------------------------------------------------------------
+// 快捷键 & 托盘
+// ---------------------------------------------------------------------------
+
+function normalizeAccel(a) {
+  const mod = IS_MAC ? 'cmd' : 'ctrl';
+  return a
+    .split('+')
+    .map((k) => k.trim().toLowerCase())
+    .map((k) => ({ commandorcontrol: mod, cmdorctrl: mod, command: 'cmd', control: 'ctrl', option: 'alt', return: 'enter' })[k] || k)
+    .sort()
+    .join('+');
+}
+
+function registerShortcuts() {
+  globalShortcut.unregisterAll();
+  for (const k of Object.keys(shortcutErrors)) delete shortcutErrors[k];
+  const handlers = {
+    toggleWindow: () => toggleWindow(),
+    clickThrough: () => setClickThrough(!clickThrough),
+    ask: () => runShortcut('ask'),
+    listen: () => runShortcut('listen'),
+    scrollUp: () => runShortcut('scrollUp'),
+    scrollDown: () => runShortcut('scrollDown'),
+    prompterPlay: () => runShortcut('prompterPlay'),
+  };
+  const seen = new Map();
+  for (const [name, fn] of Object.entries(handlers)) {
+    const accel = String(settings.shortcuts[name] || '').trim();
+    if (!accel) continue;
+    const norm = normalizeAccel(accel);
+    if (seen.has(norm)) {
+      shortcutErrors[name] = `和「${SHORTCUT_NAMES[seen.get(norm)]}」重复了`;
+      continue;
+    }
+    seen.set(norm, name);
+    try {
+      if (!globalShortcut.register(accel, fn)) shortcutErrors[name] = '被其他程序占用';
+    } catch (_) {
+      shortcutErrors[name] = '格式不对';
+    }
+  }
+  sendState();
+}
+
+function trayIcon() {
+  const file = IS_MAC ? 'trayTemplate.png' : 'tray.png';
+  const candidates = [path.join(__dirname, '..', 'assets', file), path.join(process.resourcesPath || '', 'assets', file)];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      const img = nativeImage.createFromPath(p); // 会自动带上同目录的 @2x 版本
+      if (IS_MAC) img.setTemplateImage(true);
+      return img;
+    }
+  }
+  return nativeImage.createEmpty();
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const menu = Menu.buildFromTemplate([
+    { label: win && win.isVisible() ? '隐藏窗口' : '显示窗口', click: toggleWindow },
+    { label: '开始 / 停止监听', click: () => runShortcut('listen') },
+    { label: '鼠标穿透', type: 'checkbox', checked: clickThrough, click: () => setClickThrough(!clickThrough) },
+    {
+      label: '打开设置',
+      click: () => {
+        revealWindow();
+        runShortcut('openSettings');
+      },
+    },
+    { type: 'separator' },
+    { label: '退出 QuietCue', click: () => quitApp() },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  tray = new Tray(trayIcon());
+  tray.setToolTip('QuietCue');
+  if (IS_WIN) tray.on('click', toggleWindow);
+  updateTrayMenu();
+}
+
+function quitApp() {
+  quitting = true;
+  app.quit();
+}
+
+// ---------------------------------------------------------------------------
+// 权限 & 系统声音
+// ---------------------------------------------------------------------------
+
+const ALLOWED_PERMISSIONS = new Set(['media', 'display-capture', 'clipboard-sanitized-write', 'clipboard-read']);
+
+function isOurContents(wc) {
+  return Boolean(wc && win && !win.isDestroyed() && wc.id === win.webContents.id && isAppUrl(wc.getURL()));
+}
+
+function setupSession() {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((wc, permission, callback) => callback(ALLOWED_PERMISSIONS.has(permission) && isOurContents(wc)));
+  ses.setPermissionCheckHandler((wc, permission) => ALLOWED_PERMISSIONS.has(permission) && isOurContents(wc));
+
+  // 渲染进程调用 getDisplayMedia 时，直接给"整块屏幕 + 系统声音 loopback"，不弹选择框。
+  // 画面轨道会在渲染进程里立刻停掉，只留音频。Windows 上 loopback 采集的是"默认播放设备"。
+  ses.setDisplayMediaRequestHandler(
+    async (request, callback) => {
+      if (!request.frame || !isAppUrl(request.frame.url)) return callback(null);
+      try {
+        const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+        if (!sources.length) return callback(null);
+        callback({ video: sources[0], audio: 'loopback' });
+      } catch (err) {
+        console.error('获取系统声音失败', err);
+        callback(null);
+      }
+    },
+    { useSystemPicker: false }
+  );
+}
+
+function permissionStatus() {
+  if (!IS_MAC) return { mic: 'granted', screen: 'granted' };
+  return {
+    mic: systemPreferences.getMediaAccessStatus('microphone'),
+    screen: systemPreferences.getMediaAccessStatus('screen'),
+  };
+}
+
+const PRIVACY_PANES = {
+  mic: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+  screen: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+  audio: 'x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture',
+};
+
+// ---------------------------------------------------------------------------
+// DeepSeek / 转写 API（用 Electron 的 net.fetch，走系统代理）
+// ---------------------------------------------------------------------------
+
+function trimSlash(u) {
+  return String(u || '').trim().replace(/\/+$/, '');
+}
+
+function deepseekBase() {
+  return trimSlash(settings.deepseekBaseUrl || DEFAULTS.deepseekBaseUrl);
+}
+
+// ASR 接口固定在根路径下的 /v1/tools/asr
+function deepseekRoot() {
+  return deepseekBase().replace(/\/v1$/, '');
+}
+
+function isDeepseekHost() {
+  return /deepseek\.com/i.test(deepseekBase());
+}
+
+function errMsg(err) {
+  return String(err && err.message ? err.message : err);
+}
+
+async function readError(res) {
+  let text = '';
+  try {
+    text = await res.text();
+    const j = JSON.parse(text);
+    text = (j.error && (j.error.message || j.error)) || j.message || j.detail || text;
+  } catch (_) {
+    /* 保留原文 */
+  }
+  const hint =
+    res.status === 401 ? '（API Key 不对或已失效）' : res.status === 402 ? '（账户余额不足）' : res.status === 429 ? '（请求太频繁）' : res.status === 404 ? '（地址或模型名不对）' : '';
+  return `HTTP ${res.status}${hint} ${String(text).slice(0, 200)}`.trim();
+}
+
+function toBuffer(x) {
+  if (!x) return null;
+  if (Buffer.isBuffer(x)) return x;
+  if (x instanceof ArrayBuffer) return Buffer.from(x);
+  if (ArrayBuffer.isView(x)) return Buffer.from(x.buffer, x.byteOffset, x.byteLength);
+  return null;
+}
+
+function multipart(fields, file) {
+  const boundary = '----QuietCue' + crypto.randomBytes(12).toString('hex');
+  const parts = [];
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`));
+  }
+  parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${file.name}"\r\nContent-Type: ${file.type}\r\n\r\n`));
+  parts.push(file.data);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+async function transcribe(wav) {
+  const buf = toBuffer(wav);
+  if (!buf || buf.length < 100) throw new Error('音频为空');
+  if (buf.length > 8 * 1024 * 1024) throw new Error('音频太大');
+  const useDeepseek = settings.asrProvider !== 'openai';
+  const key = useDeepseek ? getSecret('deepseekKey') : getSecret('asrKey');
+  if (!key) throw new Error(useDeepseek ? '还没填 DeepSeek API Key（设置页）' : '还没填转写服务的 API Key（设置页）');
+
+  const url = useDeepseek ? `${deepseekRoot()}/v1/tools/asr` : `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`;
+  const fields = {};
+  if (!useDeepseek) {
+    fields.model = settings.asrModel || 'whisper-1';
+    fields.response_format = 'json';
+    if (settings.asrLanguage) fields.language = settings.asrLanguage;
+  }
+  const { body, contentType } = multipart(fields, { name: 'speech.wav', type: 'audio/wav', data: buf });
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await net.fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': contentType },
+      body,
+      signal: AbortSignal.timeout(30000),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      return typeof json.text === 'string' ? json.text : '';
+    }
+    if ((res.status === 429 || res.status === 503) && attempt < 2) {
+      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      continue;
+    }
+    throw new Error('转写失败：' + (await readError(res)));
+  }
+  return '';
+}
+
+const inflight = new Map();
+
+function chatBody(messages, stream) {
+  const body = {
+    model: settings.chatModel || DEFAULTS.chatModel,
+    messages,
+    stream,
+    max_tokens: settings.thinking ? 4000 : 1200,
+  };
+  if (isDeepseekHost()) body.thinking = { type: settings.thinking ? 'enabled' : 'disabled' };
+  if (!settings.thinking) body.temperature = 0.6;
+  return body;
+}
+
+function sanitizeAsk(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const transcript = Array.isArray(p.transcript)
+    ? p.transcript
+        .slice(-200)
+        .filter((l) => l && typeof l.text === 'string')
+        .map((l) => ({ who: l.who === 'me' ? 'me' : 'them', text: l.text.slice(0, 2000), ts: Number(l.ts) || Date.now() }))
+    : [];
+  return { transcript, extra: typeof p.extra === 'string' ? p.extra.slice(0, 4000) : '' };
+}
+
+const CONNECT_TIMEOUT_MS = 25000;
+const IDLE_TIMEOUT_MS = 20000;
+
+async function askStream(id, payload) {
+  const send = (ev) => sendToRenderer('ai:event', { id, ...ev });
+  const key = getSecret('deepseekKey');
+  if (!key) return send({ type: 'error', message: '还没填 DeepSeek API Key（设置页）' });
+
+  const ctrl = new AbortController();
+  inflight.set(id, ctrl);
+  let timer = null;
+  let timeoutReason = '';
+  const arm = (ms, reason) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timeoutReason = reason;
+      ctrl.abort();
+    }, ms);
+  };
+
+  try {
+    const { transcript, extra } = sanitizeAsk(payload);
+    const messages = buildMessages({ transcript, context: settings.context, customPrompt: settings.customPrompt, extra });
+    arm(CONNECT_TIMEOUT_MS, `连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒没有响应）`);
+    const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(chatBody(messages, true)),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(await readError(res));
+
+    let gotContent = false;
+    let streamError = '';
+    let truncated = false;
+    const parser = createSSEParser((data) => {
+      if (data === '[DONE]') return;
+      let json;
+      try {
+        json = JSON.parse(data);
+      } catch (_) {
+        return;
+      }
+      if (json.error) {
+        streamError = (json.error && (json.error.message || JSON.stringify(json.error))) || '服务端返回错误';
+        return;
+      }
+      const choice = json.choices && json.choices[0];
+      if (!choice) return;
+      if (choice.finish_reason === 'length') truncated = true;
+      const delta = choice.delta;
+      if (!delta) return;
+      if (delta.reasoning_content) send({ type: 'thinking' });
+      if (delta.content) {
+        gotContent = true;
+        send({ type: 'delta', text: delta.content });
+      }
+    });
+
+    const decoder = new TextDecoder();
+    const reader = res.body.getReader();
+    arm(IDLE_TIMEOUT_MS, `回答中断（${IDLE_TIMEOUT_MS / 1000} 秒没有新内容）`);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      arm(IDLE_TIMEOUT_MS, `回答中断（${IDLE_TIMEOUT_MS / 1000} 秒没有新内容）`);
+      parser.push(decoder.decode(value, { stream: true }));
+    }
+    parser.push(decoder.decode());
+    parser.end();
+
+    if (streamError) send({ type: 'error', message: streamError });
+    else if (!gotContent) send({ type: 'error', message: '模型没有返回内容（可能被内容审核拦截），换个说法再试' });
+    else send({ type: 'done', truncated });
+  } catch (err) {
+    if (timeoutReason) send({ type: 'error', message: timeoutReason });
+    else if (ctrl.signal.aborted) send({ type: 'cancelled' });
+    else send({ type: 'error', message: errMsg(err) });
+  } finally {
+    clearTimeout(timer);
+    inflight.delete(id);
+  }
+}
+
+async function testDeepseek() {
+  const key = getSecret('deepseekKey');
+  if (!key) throw new Error('先填 API Key');
+  const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...chatBody([{ role: 'user', content: '只回复两个字：正常' }], false), max_tokens: 20 }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  const json = await res.json();
+  const text = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+  return `连接正常（${json.model || settings.chatModel}）：${String(text || '').trim().slice(0, 30)}`;
+}
+
+function silentWav(seconds = 1, rate = 16000) {
+  const n = Math.round(seconds * rate);
+  const buf = Buffer.alloc(44 + n * 2);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + n * 2, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(rate, 24);
+  buf.writeUInt32LE(rate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(n * 2, 40);
+  return buf;
+}
+
+// ---------------------------------------------------------------------------
+// IPC
+// ---------------------------------------------------------------------------
+
+function coerceSetting(k, v) {
+  const def = DEFAULTS[k];
+  if (typeof def === 'boolean') return Boolean(v);
+  if (typeof def === 'number') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : def;
+  }
+  if (typeof def === 'string') return String(v == null ? '' : v).slice(0, 200000);
+  return undefined;
+}
+
+function applySettingSideEffects(changed) {
+  if (!win) return;
+  if ('opacity' in changed) win.setOpacity(Math.min(1, Math.max(0.3, Number(settings.opacity) || 0.94)));
+  if ('contentProtection' in changed) applyProtection();
+  if ('hideDockIcon' in changed) {
+    applyDock();
+    // 切换 Dock 图标会让窗口失去置顶，重新设一次
+    setTimeout(() => win && win.setAlwaysOnTop(true, 'screen-saver'), 200);
+  }
+  if ('shortcuts' in changed) registerShortcuts();
+}
+
+function setupIpc() {
+  handle('settings:get', () => publicSettings());
+
+  handle('settings:set', (_e, patch) => {
+    if (!patch || typeof patch !== 'object') return publicSettings();
+    const changed = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (!(k in DEFAULTS) || k === 'bounds') continue;
+      if (SECRET_KEYS.includes(k)) {
+        const val = String(v || '').trim();
+        if (val !== getSecret(k) || secretErrors.has(k)) {
+          settings[k] = encryptSecret(val);
+          secretErrors.delete(k);
+          changed[k] = true;
+        }
+      } else if (k === 'shortcuts') {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+        const next = { ...DEFAULT_SHORTCUTS, ...settings.shortcuts };
+        for (const [name, accel] of Object.entries(v)) {
+          if (name in DEFAULT_SHORTCUTS) next[name] = String(accel == null ? '' : accel).trim().slice(0, 60);
+        }
+        settings.shortcuts = next;
+        changed.shortcuts = true;
+      } else {
+        const val = coerceSetting(k, v);
+        if (val !== undefined && settings[k] !== val) {
+          settings[k] = val;
+          changed[k] = true;
+        }
+      }
+    }
+    saveSettings();
+    applySettingSideEffects(changed);
+    return publicSettings();
+  });
+
+  handle('asr:transcribe', async (_e, wav) => {
+    try {
+      return { ok: true, text: await transcribe(wav) };
+    } catch (err) {
+      return { ok: false, error: errMsg(err) };
+    }
+  });
+
+  handle('ai:ask', (_e, payload) => {
+    const id = String((payload && payload.id) || Date.now()).slice(0, 64);
+    for (const [otherId, ctrl] of inflight) if (otherId !== id) ctrl.abort();
+    askStream(id, payload);
+    return id;
+  });
+
+  handle('ai:cancel', (_e, id) => {
+    const ctrl = inflight.get(String(id));
+    if (ctrl) ctrl.abort();
+  });
+
+  handle('test:deepseek', async () => {
+    try {
+      return { ok: true, message: await testDeepseek() };
+    } catch (err) {
+      return { ok: false, message: errMsg(err) };
+    }
+  });
+
+  handle('test:asr', async () => {
+    try {
+      const text = await transcribe(silentWav(1));
+      return { ok: true, message: `转写接口正常（静音测试返回：${JSON.stringify(text)}）` };
+    } catch (err) {
+      return { ok: false, message: errMsg(err) };
+    }
+  });
+
+  handle('perm:status', () => permissionStatus());
+  handle('perm:askMic', async () => {
+    if (!IS_MAC) return true;
+    return systemPreferences.askForMediaAccess('microphone');
+  });
+  handle('perm:open', (_e, which) => {
+    if (IS_MAC && PRIVACY_PANES[which]) return shell.openExternal(PRIVACY_PANES[which]);
+    if (IS_WIN && which === 'mic') return shell.openExternal('ms-settings:privacy-microphone');
+    if (IS_WIN && which === 'sound') return shell.openExternal('ms-settings:sound');
+    return undefined;
+  });
+
+  handle('win:hide', () => {
+    if (win) win.hide();
+  });
+  handle('win:clickThrough', (_e, on) => setClickThrough(Boolean(on)));
+  handle('app:quit', () => quitApp());
+  handle('app:relaunch', () => {
+    app.relaunch();
+    quitApp();
+  });
+  handle('app:state', () => ({ clickThrough, shortcutErrors: { ...shortcutErrors } }));
+}
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+
+app.on('second-instance', () => revealWindow());
+// macOS 从访达 / Spotlight 再次打开时只会触发 activate
+app.on('activate', () => revealWindow());
+
+app.whenReady().then(() => {
+  if (!gotLock) return;
+  if (IS_MAC) {
+    // 隐藏 Dock 后仍需要菜单来支持 ⌘C / ⌘V / ⌘A
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        { label: 'QuietCue', submenu: [{ label: '退出', accelerator: 'Command+Q', click: quitApp }] },
+        { role: 'editMenu' },
+      ])
+    );
+  } else {
+    Menu.setApplicationMenu(null);
+  }
+  applyDock();
+  setupSession();
+  setupIpc();
+  createWindow();
+  createTray();
+  registerShortcuts();
+});
+
+app.on('before-quit', () => {
+  quitting = true;
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
+});
+
+app.on('window-all-closed', () => {
+  if (quitting) app.quit();
+});

@@ -1,0 +1,84 @@
+{
+  "name": "quietcue",
+  "productName": "QuietCue",
+  "version": "1.0.0",
+  "description": "隐形悬浮提词器：防录屏悬浮窗 + 实时转写 + DeepSeek 回答建议",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "icons": "node scripts/make-icons.js",
+    "dist:mac": "electron-builder --mac --arm64",
+    "dist:mac:x64": "electron-builder --mac --x64",
+    "dist:win": "electron-builder --win --x64"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/stargif/quietcue.git"
+  },
+  "homepage": "https://github.com/stargif/quietcue#readme",
+  "type": "commonjs",
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "local.quietcue.app",
+    "productName": "QuietCue",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "src/**/*",
+      "assets/tray*.png",
+      "package.json"
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "assets/icon.png",
+      "category": "public.app-category.productivity",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "QuietCue 需要麦克风来转写你说的话。",
+        "NSAudioCaptureUsageDescription": "QuietCue 需要录制系统声音来转写对方说的话。",
+        "NSScreenCaptureUsageDescription": "QuietCue 通过系统录屏接口获取系统声音（不会保存画面）。",
+        "LSUIElement": true
+      }
+    },
+    "dmg": {
+      "artifactName": "QuietCue-${version}-mac-${arch}.dmg"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "QuietCue-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "QuietCue-${version}-portable.exe"
+    }
+  }
+}
