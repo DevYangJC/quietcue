@@ -602,32 +602,176 @@
     setupDragDrop();
   }
 
-  // 拖文件进窗口：文本文件放进提词稿；其他拖放一律拦下，避免页面被导航走
+  // 拖文件进窗口：在设置页拖进来的算背景资料，其他页面拖进来的第一个文件当提词稿；
+  // 其他拖放（非文件）一律拦下，避免页面被导航走
   function setupDragDrop() {
-    document.addEventListener('dragover', (e) => e.preventDefault());
+    let dropTimer = null;
+    document.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      const isFile = e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+      if (isFile && state.activeTab === 'settings') {
+        $('contextInput').classList.add('drop');
+        clearTimeout(dropTimer);
+        dropTimer = setTimeout(() => $('contextInput').classList.remove('drop'), 200);
+      }
+    });
     document.addEventListener('drop', async (e) => {
       const files = e.dataTransfer && e.dataTransfer.files;
       if (files && files.length) {
         e.preventDefault();
-        const file = files[0];
-        if (!/^text\//.test(file.type) && !/\.(txt|md|markdown)$/i.test(file.name)) {
-          showStatus('只能拖入 .txt / .md 文本文件', 'info');
+        $('contextInput').classList.remove('drop');
+        const list = Array.from(files);
+        if (state.activeTab === 'settings') {
+          $('contextField').scrollIntoView({ block: 'nearest' });
+          setImportResult('正在读取…');
+          try {
+            reportImport(await extractDropped(list));
+          } catch (err) {
+            setImportResult([{ text: `导入失败：${(err && err.message) || err}`, kind: 'err' }]);
+          }
           return;
         }
-        const text = await file.text();
-        showTab('prompter');
-        $('prompterEdit').value = text;
-        S.prompterText = text;
-        savePrompterText(text);
-        setPrompterEditing(false);
-        $('prompterView').scrollTop = 0;
-        showStatus(`已载入讲稿：${file.name}`, 'info');
+        try {
+          await loadPrompterFile(list[0]);
+        } catch (err) {
+          showStatus(`载入讲稿失败：${(err && err.message) || err}`, 'info');
+        }
         return;
       }
       const t = e.target;
       const editable = t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT');
       if (!editable) e.preventDefault();
     });
+  }
+
+  // 拖到助手页 / 提词页的文件当提词稿；保留连续空行（有人用空行控制停顿）
+  async function loadPrompterFile(file) {
+    const res = await extractDropped([file], { keepBlankLines: true });
+    if (!res.files.length) {
+      showStatus(res.errors.length ? res.errors[0].error : '读不了这个文件', 'info');
+      return;
+    }
+    const { name, text } = res.files[0];
+    showTab('prompter');
+    $('prompterEdit').value = text;
+    S.prompterText = text;
+    savePrompterText(text);
+    setPrompterEditing(false);
+    $('prompterView').scrollTop = 0;
+    showStatus(`已载入讲稿：${name}`, 'info');
+  }
+
+  // -------------------------------------------------------------------------
+  // 背景资料导入
+  // -------------------------------------------------------------------------
+
+  const CONTEXT_AI_LIMIT = 30000; // 和 lib/prompt.js 里发给 AI 的上限一致
+  const CONTEXT_STORE_LIMIT = 200000; // 和主进程保存设置时的上限一致
+  const IMPORT_MAX_BYTES = 30 * 1024 * 1024;
+  const IMPORT_MAX_FILES = 20;
+  // 和 lib/extract.js 的 SUPPORTED_EXTS 一致；其他文件不读内容，只把文件名交给主进程给出提示
+  const IMPORT_EXT_RE = /\.(txt|md|markdown|text|csv|docx|pdf)$/i;
+
+  const fmtNum = (n) => Number(n).toLocaleString('en-US');
+
+  function renderContextCount() {
+    const el = $('contextCount');
+    const n = String(S.context || '').trim().length;
+    const over = n > CONTEXT_AI_LIMIT;
+    el.textContent = over
+      ? `${fmtNum(n)} 字，超出 ${fmtNum(CONTEXT_AI_LIMIT)} 的部分 AI 看不到`
+      : `${fmtNum(n)} / ${fmtNum(CONTEXT_AI_LIMIT)} 字`;
+    el.classList.toggle('over', over);
+  }
+
+  // lines: 字符串，或 [{ text, kind: 'ok' | 'err' }]，每行单独着色
+  function setImportResult(lines) {
+    const el = $('contextImportResult');
+    const list = typeof lines === 'string' ? (lines ? [{ text: lines }] : []) : lines;
+    el.innerHTML = list.map((l) => `<span class="${l.kind || ''}">${esc(l.text)}</span>`).join('\n');
+  }
+
+  // 拖进来的文件在页面里读成字节，交给主进程提取文字
+  async function extractDropped(files, opts) {
+    const list = [];
+    const errors = [];
+    for (const file of files.slice(0, IMPORT_MAX_FILES)) {
+      if (!IMPORT_EXT_RE.test(file.name)) {
+        list.push({ name: file.name, data: new Uint8Array(0) });
+        continue;
+      }
+      if (file.size > IMPORT_MAX_BYTES) {
+        errors.push({ name: file.name, error: '文件超过 30 MB，太大了' });
+        continue;
+      }
+      try {
+        list.push({ name: file.name, data: new Uint8Array(await file.arrayBuffer()) });
+      } catch (_) {
+        errors.push({ name: file.name, error: '读不了这个文件（文件夹不能直接拖进来）' });
+      }
+    }
+    if (files.length > IMPORT_MAX_FILES) {
+      errors.push({ name: '', error: `一次最多导入 ${IMPORT_MAX_FILES} 个文件，其余的没有导入` });
+    }
+    const res = list.length ? await window.qc.extractFiles(list, opts) : { files: [], errors: [] };
+    return { files: res.files || [], errors: [...errors, ...(res.errors || [])] };
+  }
+
+  // 接在已有资料后面，每个文件前面标上文件名，方便 AI 区分、也方便自己删改
+  function appendContext(files) {
+    const box = $('contextInput');
+    const before = box.value.trimEnd();
+    let text = before;
+    for (const f of files) text += `${text ? '\n\n' : ''}【${f.name}】\n${f.text}`;
+    const cut = text.length > CONTEXT_STORE_LIMIT;
+    if (cut) text = text.slice(0, CONTEXT_STORE_LIMIT);
+    box.value = text;
+    S.context = text;
+    // 导入是一次性动作，立刻保存：不等防抖，也免得还没保存的旧内容晚一步把它盖掉
+    delete pendingPatch.context;
+    window.qc
+      .setSettings({ context: text })
+      .then((res) => {
+        S = { ...res, ...pendingPatch };
+        renderContextCount();
+        flashSaved();
+      })
+      .catch((err) => setImportResult([{ text: `保存失败：${(err && err.message) || err}`, kind: 'err' }]));
+    renderContextCount();
+    box.scrollTop = box.scrollHeight;
+    return { cut, added: text.length - before.length, beforeLen: before.trim().length, total: text.trim().length };
+  }
+
+  function reportImport(res) {
+    const files = (res && res.files) || [];
+    const errors = (res && res.errors) || [];
+    const lines = [];
+    if (files.length) {
+      const r = appendContext(files);
+      const names = files.length <= 3 ? files.map((f) => f.name).join('、') : `${files.length} 个文件`;
+      lines.push({ text: `已导入 ${names}，共 ${fmtNum(r.added)} 字`, kind: 'ok' });
+      if (r.cut) lines.push({ text: `资料超过 ${fmtNum(CONTEXT_STORE_LIMIT)} 字，后面的部分没有保存`, kind: 'err' });
+      if (r.beforeLen >= CONTEXT_AI_LIMIT) {
+        lines.push({ text: `原有资料已满 ${fmtNum(CONTEXT_AI_LIMIT)} 字，新导入的内容 AI 看不到，请删减前面的内容`, kind: 'err' });
+      } else if (r.total > CONTEXT_AI_LIMIT) {
+        lines.push({ text: `总字数超过 ${fmtNum(CONTEXT_AI_LIMIT)}，最后约 ${fmtNum(r.total - CONTEXT_AI_LIMIT)} 字 AI 看不到`, kind: 'err' });
+      }
+    }
+    for (const err of errors) lines.push({ text: err.name ? `${err.name}：${err.error}` : err.error, kind: 'err' });
+    setImportResult(lines);
+  }
+
+  async function importContextFiles() {
+    const btn = $('btnImportContext');
+    btn.disabled = true;
+    try {
+      const res = await window.qc.pickFiles();
+      if (!res || !res.canceled) reportImport(res);
+    } catch (err) {
+      setImportResult([{ text: `导入失败：${(err && err.message) || err}`, kind: 'err' }]);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -763,6 +907,7 @@
     $('asrOpenaiFields').hidden = S.asrProvider !== 'openai';
     $('secretWarning').hidden = !S.secretWarning;
     $('secretWarning').textContent = S.secretWarning || '';
+    renderContextCount();
     const hint = $('protectHint');
     if (isMac()) {
       hint.className = 'hint warn';
@@ -796,7 +941,9 @@
   const flushPatch = debounce(async () => {
     const patch = { ...pendingPatch };
     for (const k of Object.keys(pendingPatch)) delete pendingPatch[k];
-    S = await window.qc.setSettings(patch);
+    const res = await window.qc.setSettings(patch);
+    // 等待保存期间又改过的字段以本地为准，下一轮再保存
+    S = { ...res, ...pendingPatch };
     onSettingsChanged(patch);
     flashSaved();
   }, 350);
@@ -917,6 +1064,7 @@
     );
 
     f.querySelectorAll('[data-perm]').forEach((btn) => btn.addEventListener('click', () => window.qc.openPrivacy(btn.dataset.perm)));
+    $('btnImportContext').addEventListener('click', importContextFiles);
     $('btnRelaunch').addEventListener('click', () => window.qc.relaunch());
     $('btnQuit').addEventListener('click', () => window.qc.quit());
     $('btnTestDeepseek').addEventListener('click', () => runTest('btnTestDeepseek', 'testDeepseekResult', () => window.qc.testDeepseek()));

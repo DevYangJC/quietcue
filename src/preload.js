@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('qc', {
   cancelAsk: (id) => ipcRenderer.invoke('ai:cancel', id),
   testDeepseek: () => ipcRenderer.invoke('test:deepseek'),
   testAsr: () => ipcRenderer.invoke('test:asr'),
+  pickFiles: () => ipcRenderer.invoke('files:pick'),
+  extractFiles: (list, opts) => ipcRenderer.invoke('files:extract', list, opts),
   permStatus: () => ipcRenderer.invoke('perm:status'),
   askMic: () => ipcRenderer.invoke('perm:askMic'),
   openPrivacy: (which) => ipcRenderer.invoke('perm:open', which),

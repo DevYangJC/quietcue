@@ -5,7 +5,8 @@
 - **防录屏**：共享屏幕、录屏、截图时，对方看不到这个窗口。
 - **实时转写**：同时听系统声音（对方）和麦克风（你），自动断句后转成文字。
 - **AI 回答建议**：对方问完问题，自动用 DeepSeek 生成一段能直接照着说的回答；也能手动生成或打字提问。
-- **提词稿**：粘贴讲稿或直接拖入 `.txt` / `.md` 文件，自动滚动，第一行对准视线引导带。
+- **背景资料**：导入简历、项目文档、准备好的问答（txt / md / docx / pdf），AI 回答时优先依据资料内容，资料里没有的数字和经历不会乱编。
+- **提词稿**：粘贴讲稿或直接拖入 txt / md / docx / pdf 文件，自动滚动，第一行对准视线引导带。
 
 只需要**一个 DeepSeek API Key**：语音转写用 DeepSeek 的语音识别接口（`/v1/tools/asr`），回答用 `deepseek-flash`。
 
@@ -15,15 +16,15 @@
 
 ### 方式一：用打包好的安装包
 
-到本仓库的 [Releases](../../releases) 页面下载；还没有发布安装包时，按文末"开发"一节自己打包（Mac 上能同时打出 macOS 和 Windows 版）。
+到本仓库的 [Releases](../../releases/latest) 页面下载最新版，也可以按文末"开发"一节自己打包（Mac 上能同时打出 macOS 和 Windows 版）。文件名不带版本号，`releases/latest/download/文件名` 这样的直链始终指向最新版。
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| macOS（Apple 芯片） | `QuietCue-1.0.0-mac-arm64.dmg` | 拖进"应用程序"。没有 Apple 开发者签名，第一次打开要在"访达"里**右键 → 打开**，或到 系统设置 → 隐私与安全性 → "仍要打开" |
-| Windows 10/11 x64 | `QuietCue-Setup-1.0.0.exe` | 安装版。SmartScreen 拦截时点"更多信息 → 仍要运行" |
-| Windows 10/11 x64 | `QuietCue-1.0.0-portable.exe` | 免安装，双击就能运行 |
+| macOS（Apple 芯片） | `QuietCue-mac-arm64.dmg` | 拖进"应用程序"。没有 Apple 开发者签名，第一次打开要在"访达"里**右键 → 打开**，或到 系统设置 → 隐私与安全性 → "仍要打开" |
+| Windows 10/11 x64 | `QuietCue-Setup.exe` | 安装版。SmartScreen 拦截时点"更多信息 → 仍要运行" |
+| Windows 10/11 x64 | `QuietCue-portable.exe` | 免安装，双击就能运行 |
 
-### 方式二：源码运行（需要 Node.js 20+）
+### 方式二：源码运行（需要 Node.js 22+）
 
 ```bash
 npm install
@@ -42,7 +43,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 1. 打开后窗口在屏幕右上角。点 **设置**，填入 DeepSeek API Key（[platform.deepseek.com](https://platform.deepseek.com) 获取）。
 2. 点 **测试连接**、**测试转写接口**，两个都显示正常就行。
-3. 可选：在"背景资料"里贴上简历、产品资料或讲稿要点，AI 回答会优先参考。
+3. 可选：准备"背景资料"，AI 回答会优先参考。可以直接粘贴，也可以点 **导入文件** 选择简历、项目文档（txt / md / docx / pdf，可多选），或者把文件拖到设置页。导入的内容带着文件名接在已有资料后面，可以随时删改。只有前 3 万字会发给 AI，超出时字数会变色提醒。
 4. 回到 **助手** 页，点 **开始监听**。
 
 ### macOS 权限
@@ -99,7 +100,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 按 DeepSeek 2026-12 的官方价格：
 
 - 语音转写：$0.116 / 小时音频（限时 5 折 $0.058）。只有检测到有人说话的片段才会上传，静音不计费。
-- 回答：`deepseek-flash` 每次几百 token，一场一小时的会议通常不到 ¥1。
+- 回答：`deepseek-flash` 每次几百 token，一场一小时的会议通常不到 ¥1。背景资料每次都会一起发送，资料越长每次花费越多、回答也越慢，建议精简到几千字。
 
 也可以在设置里把转写换成其他 OpenAI 兼容接口，比如硅基流动的 `FunAudioLLM/SenseVoiceSmall`（Base URL `https://api.siliconflow.cn/v1`）。
 
@@ -116,6 +117,10 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 **断句太碎或者太慢**：调整 设置 → 断句灵敏度。环境吵就调低，说话声音小就调高。
 
 **自动回答太频繁**：关掉助手页的"自动"开关，需要时按快捷键手动生成。
+
+**导入 PDF 提示"没有读到文字"**：扫描件或图片 PDF 里没有文字层，需要先用 OCR 工具转成文字再导入。旧版 `.doc` 请在 Word 里另存为 `.docx`。
+
+**选文件的窗口会被共享出去吗**：会。系统的选文件窗口不受防录屏保护，建议在共享屏幕前导入资料。
 
 **模型名报错**：DeepSeek 的模型名会更新，在 设置 → 模型 里改成官方文档里的新名字。
 
@@ -136,14 +141,18 @@ src/
   preload.js           安全桥接（contextIsolation + sandbox）
   renderer/            界面：助手 / 提词 / 设置；audio.js 采集；capture-worklet.js 混音
   lib/                 断句 VAD、WAV 编码、文本处理、SSE 解析、提示词（Node 和页面共用）
+                       extract.js：导入文件转文字（txt / md / docx / pdf，只在主进程用）
 test/
   lib.test.js          单元测试
+  extract.test.js      导入文件的单元测试（fixtures/ 里是样例简历）
   e2e-mock.js          端到端测试：模拟 DeepSeek 接口，用 say 合成语音喂进应用（仅 macOS）
+  e2e-import.js        端到端测试：往设置页拖入 PDF / Word，检查导入和保存
 ```
 
 ```bash
 npm test                      # 单元测试
-node test/e2e-mock.js         # 端到端测试
+node test/e2e-mock.js         # 端到端测试：转写和回答
+node test/e2e-import.js       # 端到端测试：导入背景资料
 npm run dist:mac              # 打包 macOS（Apple 芯片 arm64）
 npm run dist:mac:x64          # 打包 macOS（Intel x64）
 npm run dist:win              # 打包 Windows（x64，可以在 Mac 上交叉打包）

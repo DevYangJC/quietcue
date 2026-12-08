@@ -175,10 +175,18 @@
       <fieldset>
         <legend>回答</legend>
         <label class="check"><input type="checkbox" name="autoAnswer" /><span>对方提问后自动生成回答</span></label>
-        <label class="field">
-          <span>背景资料（简历、产品资料、讲稿要点…）</span>
-          <textarea name="context" rows="5" placeholder="AI 回答时会优先参考这里的内容"></textarea>
-        </label>
+        <div class="field" id="contextField">
+          <div class="field-head">
+            <label for="contextInput">背景资料（简历、项目资料、讲稿要点…）</label>
+            <button type="button" class="mini" id="btnImportContext">导入文件</button>
+          </div>
+          <textarea id="contextInput" name="context" rows="6" placeholder="AI 回答时会优先参考这里的内容。可以直接粘贴，也可以点「导入文件」或把文件拖到这里"></textarea>
+          <div class="field-foot">
+            <span class="test-result" id="contextImportResult"></span>
+            <span class="count" id="contextCount"></span>
+          </div>
+          <p class="hint">支持 txt、md、docx、pdf，可以一次选多个，内容会接在已有资料后面。弹出的选文件窗口不防录屏，最好在共享屏幕前导入。</p>
+        </div>
         <label class="field">
           <span>额外要求</span>
           <textarea name="customPrompt" rows="2" placeholder="例如：回答控制在三句话以内；语气正式一点"></textarea>

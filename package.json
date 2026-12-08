@@ -1,7 +1,7 @@
 {
   "name": "quietcue",
   "productName": "QuietCue",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "隐形悬浮提词器：防录屏悬浮窗 + 实时转写 + DeepSeek 回答建议",
   "main": "src/main.js",
   "private": true,
@@ -34,7 +34,14 @@
     "files": [
       "src/**/*",
       "assets/tray*.png",
-      "package.json"
+      "package.json",
+      "!**/*.{map,d.ts,d.mts,md}",
+      "!node_modules/@napi-rs/**",
+      "!node_modules/pdfjs-dist/{build,web,types,image_decoders,wasm,iccs,standard_fonts}/**",
+      "!node_modules/pdfjs-dist/legacy/{web,image_decoders}/**",
+      "!node_modules/pdfjs-dist/legacy/build/{pdf.min.mjs,pdf.worker.min.mjs,pdf.sandbox*,pdf.renderer*}",
+      "!node_modules/mammoth/{mammoth.browser*.js,test,browser,bin}/**",
+      "!node_modules/mammoth/mammoth.browser*.js"
     ],
     "mac": {
       "target": [
@@ -50,10 +57,11 @@
         "NSAudioCaptureUsageDescription": "QuietCue 需要录制系统声音来转写对方说的话。",
         "NSScreenCaptureUsageDescription": "QuietCue 通过系统录屏接口获取系统声音（不会保存画面）。",
         "LSUIElement": true
-      }
+      },
+      "artifactName": "QuietCue-mac-${arch}.${ext}"
     },
     "dmg": {
-      "artifactName": "QuietCue-${version}-mac-${arch}.dmg"
+      "artifactName": "QuietCue-mac-${arch}.dmg"
     },
     "win": {
       "target": [
@@ -75,10 +83,14 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "artifactName": "QuietCue-Setup-${version}.exe"
+      "artifactName": "QuietCue-Setup.exe"
     },
     "portable": {
-      "artifactName": "QuietCue-${version}-portable.exe"
+      "artifactName": "QuietCue-portable.exe"
     }
+  },
+  "dependencies": {
+    "mammoth": "1.13.1",
+    "pdfjs-dist": "6.5.438"
   }
 }

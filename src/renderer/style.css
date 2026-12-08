@@ -324,6 +324,15 @@ legend { font-weight: 600; color: var(--text); padding: 0; margin-bottom: 6px; f
   user-select: text;
 }
 .field textarea { resize: vertical; line-height: 1.5; }
+.field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.field-head label { color: var(--text-2); font-size: 12px; }
+.field-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-height: 16px; }
+.field-foot .test-result { min-width: 0; overflow-wrap: anywhere; white-space: pre-line; }
+.field-foot .test-result .ok { color: var(--me); }
+.field-foot .test-result .err { color: var(--danger); }
+.field-foot .count { flex: none; margin-left: auto; color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.field-foot .count.over { color: var(--them); }
+.field textarea.drop { border-color: var(--accent); background: #1e2533; }
 .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent-2); }
 .secret { display: flex; gap: 6px; }
 .secret input { flex: 1; }

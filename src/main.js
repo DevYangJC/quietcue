@@ -10,6 +10,7 @@ const {
   Menu,
   Tray,
   desktopCapturer,
+  dialog,
   globalShortcut,
   ipcMain,
   nativeImage,
@@ -22,6 +23,7 @@ const {
 } = require('electron');
 const { createSSEParser } = require('./lib/sse');
 const { buildMessages } = require('./lib/prompt');
+const { extractText, ExtractError, SUPPORTED_EXTS, MAX_FILE_BYTES } = require('./lib/extract');
 
 const IS_MAC = process.platform === 'darwin';
 const IS_WIN = process.platform === 'win32';
@@ -766,6 +768,61 @@ function silentWav(seconds = 1, rate = 16000) {
 }
 
 // ---------------------------------------------------------------------------
+// 导入背景资料
+// ---------------------------------------------------------------------------
+
+const MAX_IMPORT_FILES = 20;
+
+// items: [{ name, load: () => Promise<Buffer|Uint8Array> }]，逐个提取，单个失败不影响其他文件
+async function extractFiles(items, opts = {}) {
+  const files = [];
+  const errors = [];
+  for (const item of items.slice(0, MAX_IMPORT_FILES)) {
+    try {
+      files.push(await extractText(item.name, await item.load(), opts));
+    } catch (err) {
+      if (!(err instanceof ExtractError)) console.error('[import] 读取失败', item.name, err);
+      errors.push({ name: item.name, error: err instanceof ExtractError ? err.message : `读取失败：${errMsg(err)}` });
+    }
+  }
+  if (items.length > MAX_IMPORT_FILES) {
+    errors.push({ name: '', error: `一次最多导入 ${MAX_IMPORT_FILES} 个文件，其余的没有导入` });
+  }
+  return { files, errors };
+}
+
+async function pickContextFiles() {
+  // macOS 上选文件窗口以 sheet 形式挂在悬浮窗上，比悬浮窗宽得多；悬浮窗贴着屏幕边时系统会把它挪开
+  // 给 sheet 腾地方。记下原来的位置，选完放回原处
+  const before = win && !win.isDestroyed() ? win.getPosition() : null;
+  let res;
+  try {
+    res = await dialog.showOpenDialog(win, {
+      title: '导入背景资料',
+      buttonLabel: '导入',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '文档（txt、md、docx、pdf）', extensions: SUPPORTED_EXTS.map((e) => e.slice(1)) }],
+    });
+  } finally {
+    if (before && win && !win.isDestroyed()) {
+      const [x, y] = win.getPosition();
+      if (x !== before[0] || y !== before[1]) win.setPosition(before[0], before[1]);
+    }
+  }
+  if (res.canceled || !res.filePaths.length) return { canceled: true, files: [], errors: [] };
+  return extractFiles(
+    res.filePaths.map((p) => ({
+      name: path.basename(p),
+      load: async () => {
+        const st = await fs.promises.stat(p);
+        if (st.size > MAX_FILE_BYTES) throw new ExtractError('文件超过 30 MB，太大了');
+        return fs.promises.readFile(p);
+      },
+    }))
+  );
+}
+
+// ---------------------------------------------------------------------------
 // IPC
 // ---------------------------------------------------------------------------
 
@@ -827,6 +884,18 @@ function setupIpc() {
     applySettingSideEffects(changed);
     return publicSettings();
   });
+
+  handle('files:pick', () => pickContextFiles());
+  // 拖进窗口的文件由页面读成字节传过来；当提词稿时保留连续空行
+  handle('files:extract', (_e, list, opts) =>
+    extractFiles(
+      (Array.isArray(list) ? list : []).map((f) => ({
+        name: String((f && f.name) || ''),
+        load: async () => f && f.data,
+      })),
+      { keepBlankLines: Boolean(opts && opts.keepBlankLines) }
+    )
+  );
 
   handle('asr:transcribe', async (_e, wav) => {
     try {
