@@ -34,7 +34,7 @@ function setupPage() {
     vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k',
     prompterText: '', prompterSpeed: 30, prompterFontSize: 28, onboarded: true, platform: 'darwin', shortcuts, defaultShortcuts: shortcuts,
   };
-  const T = { asks: [], cancels: [], transcribes: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], stopped: [] };
+  const T = { asks: [], cancels: [], transcribes: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [] };
   window.T = T;
   const $ = (id) => document.getElementById(id);
 
@@ -58,8 +58,8 @@ function setupPage() {
     testDeepseek: async () => ({ ok: true, message: '正常' }),
     testAsr: async () => ({ ok: true, message: '正常' }),
     onAiEvent: (cb) => (T.sendAi = cb),
-    asrStreamStart: async (who) => ({ ok: true, id: T.streams.push(who) }),
-    asrStreamPush: () => {},
+    asrStreamStart: async (who, opts) => (T.streamOpts.push(opts), { ok: true, id: T.streams.push(who) }),
+    asrStreamPush: (id, samples, voiced) => T.pushed.push({ id, tag: samples[0], voiced }),
     asrStreamStop: async (id) => void T.stopped.push(id),
     saveSession: async (record) => void T.saves.push(record),
     saveSessionSync: () => {},
@@ -489,6 +489,16 @@ const CASES = {
     const second = await start();
     shortcut('windowHidden');
     T.check('隐藏窗口也停', second !== first && second.stopped, caps.length);
+    shortcut('prompterPlayHidden');
+    await T.wait(100);
+    T.check('窗口隐藏时按快捷键不会开始采集，并留下提示', caps.length === 2 && T.status().includes('先显示窗口'), [caps.length, T.status()]);
+    shortcut('prompterPlay');
+    await T.wait(100);
+    T.check('显示后再按就能开始，提示收起', caps.length === 3 && !caps[2].stopped && !T.status(), [caps.length, T.status()]);
+    $('btnPrompterPlay').click();
+    $('prompterFollow').click();
+    shortcut('prompterPlayHidden');
+    T.check('匀速滚动不上传声音，隐藏时照常能用', caps.length === 3 && $('btnPrompterPlay').textContent === '暂停', $('btnPrompterPlay').textContent);
   },
 
   '提前转写只用于对方': async () => {
@@ -534,6 +544,109 @@ const CASES = {
     T.sendAsr({ id, who: 'them', type: 'closed' });
     await T.wait(30);
     T.check('停止后马上重新开始，上一次的最后一句也收得到', T.stopped.includes(id) && document.getElementById('transcriptBody').textContent.includes('最后半句话说完了') && !document.querySelector('.line.pending'));
+  },
+
+  '实时转写卡住后重连': async () => {
+    const select = document.getElementById('settingsForm').elements.asrProvider;
+    select.value = 'realtime';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(500);
+    await T.listen();
+    const last = () => T.streams.lastIndexOf('them') + 1;
+    // 送 100 毫秒声音，第一个采样当标记
+    const chunk = async (tag) => {
+      const a = new Float32Array(1600);
+      a[0] = tag;
+      T.caps.them.opts.onAudio(a);
+      await T.wait(100);
+    };
+    const tags = (id) => T.pushed.filter((p) => p.id === id).map((p) => p.tag);
+    const lines = () => [...document.querySelectorAll('.line.them .txt')].map((e) => e.textContent);
+    const first = last();
+    T.sendAsr({ id: first, who: 'them', type: 'started' });
+    T.caps.them.speaking = true;
+    await chunk(1);
+    await chunk(2);
+    T.sendAsr({ id: first, who: 'them', type: 'text', text: '第一句说完了', final: true, beginMs: 0, endMs: 130 });
+    await chunk(3);
+    T.sendAsr({ id: first, who: 'them', type: 'text', text: '第二句说', final: false, beginMs: 140, endMs: 0 });
+    T.check('把有没有人在说话告诉主进程', T.pushed.every((p) => p.voiced === true), T.pushed);
+    T.sendAsr({ id: first, who: 'them', type: 'error', message: '实时转写没有回应', stalled: true });
+    T.sendAsr({ id: first, who: 'them', type: 'closed' });
+    T.check('提示没有回应、正在重连，半句话先留着', /没有回应，正在重连/.test(T.status()) && lines().join() === '第一句说完了,第二句说', [T.status(), lines()]);
+    await chunk(4);
+    await T.wait(1100);
+    const second = last();
+    T.check('自动重连，只补传没转完的和断线期间的声音', second !== first && tags(second).join() === '3,4', tags(second));
+    T.check('重连后先不判断卡死，免得放音乐时反复重连', T.streamOpts[second - 1].watch === false && T.streamOpts[first - 1].watch === true, T.streamOpts);
+    T.sendAsr({ id: second, who: 'them', type: 'started' });
+    T.check('一连上提示就收起，不用等人说话', !T.status(), T.status());
+    T.sendAsr({ id: second, who: 'them', type: 'text', text: '第二句说完整了', final: true, beginMs: 0, endMs: 190 });
+    T.check('补上的文字接在原来那半句里，不重复', lines().join() === '第一句说完了,第二句说完整了', lines());
+
+    T.sendAsr({ id: second, who: 'them', type: 'text', text: '第三句', final: false, beginMs: 300, endMs: 0 });
+    T.sendAsr({ id: second, who: 'them', type: 'closed' });
+    document.getElementById('btnListen').click();
+    await T.wait(1300);
+    T.check('重连途中停止监听：不再重连，提示收起，半句话保留', last() === second && !T.status() && lines().at(-1) === '第三句' && !document.querySelector('.line.pending'), [T.streams, T.status(), lines()]);
+  },
+
+  '实时转写反复断线': async () => {
+    const select = document.getElementById('settingsForm').elements.asrProvider;
+    select.value = 'realtime';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(500);
+    await T.listen();
+    const last = () => T.streams.lastIndexOf('them') + 1;
+    const lines = () => [...document.querySelectorAll('.line.them .txt')].map((e) => e.textContent);
+    T.caps.them.opts.onAudio(new Float32Array(1600));
+    // 每条连接都只来得及出半句就断
+    for (let i = 0; i <= 5; i++) {
+      const id = last();
+      T.sendAsr({ id, who: 'them', type: 'started' });
+      T.sendAsr({ id, who: 'them', type: 'text', text: '说到一半', final: false, beginMs: 0, endMs: 0 });
+      T.sendAsr({ id, who: 'them', type: 'closed' });
+      if (i < 5) await T.wait(1000 * (i + 1) + 150);
+    }
+    const total = T.streams.length;
+    await T.wait(1500);
+    T.check('补传出来的半句不算恢复，重连 5 次后停下', T.streams.length === total && T.status().includes('已停止重试'), [T.streams, T.status()]);
+    T.check('只留一行，内容还在', lines().join() === '说到一半' && !document.querySelector('.line.pending'), lines());
+  },
+
+  '重连后没听出内容': async () => {
+    const select = document.getElementById('settingsForm').elements.asrProvider;
+    select.value = 'realtime';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(500);
+    await T.listen();
+    const last = () => T.streams.lastIndexOf('them') + 1;
+    const first = last();
+    T.caps.them.opts.onAudio(new Float32Array(1600));
+    T.sendAsr({ id: first, who: 'them', type: 'text', text: '已经出来的半句', final: false, beginMs: 0, endMs: 0 });
+    T.sendAsr({ id: first, who: 'them', type: 'closed' });
+    await T.wait(1150);
+    T.sendAsr({ id: last(), who: 'them', type: 'text', text: '', final: true, beginMs: 0, endMs: 100 });
+    const el = document.querySelector('.line.them:not(.pending) .txt');
+    T.check('断线前的半句不会消失', last() !== first && el && el.textContent === '已经出来的半句', document.getElementById('transcriptBody').textContent);
+  },
+
+  '跟随时实时转写没有回应': async () => {
+    const $ = (id) => document.getElementById(id);
+    const select = $('settingsForm').elements.asrProvider;
+    select.value = 'realtime';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    document.querySelector('.tab[data-tab=prompter]').click();
+    $('prompterEdit').value = '各位好，今天介绍一下新用户留存方案。';
+    $('prompterFollow').click();
+    $('btnPrompterPlay').click();
+    await T.wait(100);
+    T.sendAsr({ id: 1, who: 'follow', type: 'error', message: '实时转写没有回应', stalled: true });
+    T.sendAsr({ id: 1, who: 'follow', type: 'closed' });
+    await T.wait(50);
+    T.check('换条连接接着跟，不中途停下', T.streams.join() === 'follow,follow' && T.streamOpts[1].watch === false && $('btnPrompterPlay').textContent === '暂停', [T.streams, T.streamOpts]);
+    T.sendAsr({ id: 2, who: 'follow', type: 'error', message: '实时转写连接断开了' });
+    T.check('真的断了才停下并说明原因', $('btnPrompterPlay').textContent !== '暂停' && T.status().includes('断开'), T.status());
   },
 
   '对方还在说话时截图提问': async () => {

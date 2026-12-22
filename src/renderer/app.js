@@ -36,7 +36,7 @@
   let lineSeq = 0;
   const EARLY_MS = 300; // 对方一停顿就先转写，等确认说完时结果多半已经回来了
   const early = {}; // who → { token, result }
-  const live = {}; // 实时转写：who → { id, startedAt, line, retries }
+  const live = {}; // 实时转写：who → 通道，见 openLive
 
   const SHORTCUT_LABELS = {
     toggleWindow: '显示 / 隐藏窗口',
@@ -207,6 +207,7 @@
         if (state.captures[w] !== cap) return;
         cap.stop();
         delete state.captures[w];
+        closeLive(w);
         showStatus(`${w === 'them' ? '系统声音' : '麦克风'}采集中断了`, 'error');
         if (!Object.keys(state.captures).length) stopListening();
         else updateListenUI();
@@ -468,26 +469,60 @@
 
   const LIVE_RETRIES = 5;
 
-  async function openLive(who, retries = 0) {
-    const ch = { id: null, startedAt: 0, line: null, retries, closed: false, error: '' };
+  const REPLAY_MS = 30000; // 断线后最多补传这么久的声音
+  const STABLE_MS = 60000; // 连着这么久才断的，重试次数从头算
+  const reconnecting = new Set(); // 正在重连的声道
+  let reconnectNotice = '';
+
+  // prev：断掉的那条通道，没转完的声音和半句话接着用
+  async function openLive(who, prev) {
+    const ch = {
+      id: null,
+      startedAt: 0, // 送给这条连接的第一段声音是什么时候的
+      openedAt: 0,
+      line: prev ? prev.line : null,
+      carried: prev ? prev.line : null, // 从断掉的连接接过来的半句话
+      audio: prev ? prev.audio : [], // 还没转成完整句子的声音：{ at, ms, samples }
+      retries: prev ? prev.retries + 1 : 0,
+      stalled: Boolean(prev && prev.stalled), // 因为没有回应重连过，之后还没收到文字
+      closed: false,
+      error: '',
+    };
     live[who] = ch;
-    const res = await window.qc.asrStreamStart(who);
+    const res = await window.qc.asrStreamStart(who, { watch: !ch.stalled });
     if (live[who] !== ch) {
       if (res.ok) window.qc.asrStreamStop(res.id);
       return;
     }
-    if (res.ok) ch.id = res.id;
-    else {
-      delete live[who];
-      showStatus(res.error, 'error');
-    }
+    if (!res.ok) return giveUpLive(who, ch, res.error);
+    ch.id = res.id;
+    if (ch.audio.length) ch.startedAt = ch.audio[0].at;
+    for (const a of ch.audio) window.qc.asrStreamPush(ch.id, a.samples, false);
+  }
+
+  function giveUpLive(who, ch, message) {
+    delete live[who];
+    reconnecting.delete(who);
+    dropLiveLine(ch);
+    showStatus(message, 'error');
+  }
+
+  // 后面不会再有结果了，半句话就按已经出来的文字算
+  function dropLiveLine(ch) {
+    if (ch.line) finishLiveLine(ch, ch.line.partial, Date.now());
   }
 
   function pushLive(who, samples) {
     const ch = live[who];
-    if (!ch || !ch.id) return;
-    if (!ch.startedAt) ch.startedAt = Date.now() - (samples.length / 16000) * 1000;
-    window.qc.asrStreamPush(ch.id, samples);
+    if (!ch) return;
+    const ms = samples.length / 16;
+    const at = Date.now() - ms;
+    ch.audio.push({ at, ms, samples });
+    while (ch.audio[0].at < at - REPLAY_MS) ch.audio.shift();
+    if (!ch.id) return; // 还没连上，连上后一起补传
+    if (!ch.startedAt) ch.startedAt = at;
+    const cap = state.captures[who];
+    window.qc.asrStreamPush(ch.id, samples, Boolean(cap && cap.isSpeaking()));
   }
 
   const closing = new Map(); // 正在收尾的通道，按编号存：这时可能已经重新开始监听了
@@ -497,7 +532,9 @@
     const ch = live[who];
     if (!ch) return;
     delete live[who];
-    if (!ch.id) return; // 还没连上，openLive 发现换了通道会自己关掉
+    reconnecting.delete(who);
+    if (!reconnecting.size) hideStatusIf(reconnectNotice);
+    if (!ch.id) return dropLiveLine(ch); // 还没连上，openLive 发现换了通道会自己关掉
     ch.closed = true;
     closing.set(ch.id, ch);
     window.qc.asrStreamStop(ch.id);
@@ -508,38 +545,49 @@
     const ch = closing.get(ev.id) || live[ev.who];
     if (!ch || ch.id !== ev.id) return;
     if (ev.type === 'text') onLiveText(ev.who, ch, ev);
-    else if (ev.type === 'error') ch.error = ev.message;
-    else if (ev.type === 'closed') {
-      if (ch.line) finishLiveLine(ch, ch.line.partial, Date.now());
-      closing.delete(ev.id);
-      if (live[ev.who] === ch) delete live[ev.who];
-      if (ch.closed || !state.captures[ev.who]) return;
-      if (ch.retries >= LIVE_RETRIES) {
-        showStatus(`${ch.error || '实时转写断开了'}。已停止重试，请停止后重新开始监听`, 'error');
-        return;
-      }
-      showStatus(`${ch.error || '实时转写断开了'}，正在重连…`, 'error');
-      const gen = state.listenGen;
-      setTimeout(() => {
-        if (gen === state.listenGen && state.captures[ev.who] && !live[ev.who]) openLive(ev.who, ch.retries + 1);
-      }, 1000 * (ch.retries + 1));
-    }
+    else if (ev.type === 'started') {
+      ch.openedAt = Date.now();
+      reconnecting.delete(ev.who);
+      if (!reconnecting.size) hideStatusIf(reconnectNotice);
+    } else if (ev.type === 'error') {
+      ch.error = ev.message;
+      if (ev.stalled) ch.stalled = true;
+    } else if (ev.type === 'closed') onLiveClosed(ev.who, ch, ev.id);
+  }
+
+  function onLiveClosed(who, ch, id) {
+    closing.delete(id);
+    if (ch.closed || live[who] !== ch) return dropLiveLine(ch);
+    ch.id = null;
+    if (ch.openedAt && Date.now() - ch.openedAt > STABLE_MS) ch.retries = 0;
+    const why = ch.error || '实时转写断开了';
+    if (ch.retries >= LIVE_RETRIES) return giveUpLive(who, ch, `${why}。已停止重试，请停止后重新开始监听`);
+    reconnecting.add(who);
+    reconnectNotice = `${why}，正在重连，刚说的话会补上…`;
+    showStatus(reconnectNotice, 'error');
+    setTimeout(() => {
+      if (live[who] === ch) openLive(who, ch); // 期间停止监听的话，通道已经不在了
+    }, 1000 * (ch.retries + 1));
   }
 
   function onLiveText(who, ch, ev) {
-    if (ch.retries) {
-      ch.retries = 0;
-      hideStatus();
-    }
+    ch.stalled = false;
     if (!ch.line) {
       if (!ev.text.trim()) return;
       ch.line = { id: ++lineSeq, who, ts: ch.startedAt + ev.beginMs, durationMs: 0, text: '', partial: '', pending: true, failed: false, question: false, wav: null };
       addLine(ch.line);
     }
-    ch.line.partial = ev.text;
+    // 接过来的半句话，新连接没听出内容时保留原来的文字
+    const text = ev.text.trim() || (ch.line === ch.carried ? ch.line.partial : '');
+    ch.line.partial = text;
     ch.line.createdAt = Date.now(); // 还在出字，不算"转写太久没回来"
-    if (ev.final) finishLiveLine(ch, ev.text, ch.startedAt + ev.endMs);
-    else renderTranscript();
+    if (!ev.final) return renderTranscript();
+    const endAt = ev.endMs ? ch.startedAt + ev.endMs : Date.now() - S.pauseMs; // 停顿这么久才会断句
+    const left = ch.audio.filter((a) => a.at >= endAt); // 转完的不用再补传
+    // 转完了一句才算真的恢复。只出半句不算：那可能只是补传的内容，否则会没完没了地重连、重复计费
+    if (left.length < ch.audio.length) ch.retries = 0;
+    ch.audio = left;
+    finishLiveLine(ch, text, endAt);
   }
 
   function finishLiveLine(ch, text, endAt) {
@@ -1233,9 +1281,12 @@
     }
   }
 
+  const HIDDEN_FOLLOW_NOTICE = '窗口隐藏时不会开始语音跟随，请先显示窗口再按一次';
+
   function setPrompterPlaying(on) {
     if (on && state.prompterEditing) setPrompterEditing(false);
     if (on && S.prompterFollow && !canFollow()) return;
+    if (on) hideStatusIf(HIDDEN_FOLLOW_NOTICE);
     state.prompterPlaying = on;
     renderPlayButton();
     if (on && S.prompterFollow) startFollow();
@@ -1312,7 +1363,7 @@
         stream,
         sensitivity: S.vadSensitivity,
         maxSilenceMs: S.pauseMs,
-        onAudio: (samples) => follow.streamId && window.qc.asrStreamPush(follow.streamId, samples),
+        onAudio: (samples) => follow.streamId && window.qc.asrStreamPush(follow.streamId, samples, cap.isSpeaking()),
         onSegment: (_who, seg) => {
           if (!stale()) heardFollow(seg.samples.slice(-16 * FOLLOW_TAIL_MS), gen);
         },
@@ -1326,10 +1377,7 @@
       if (stale()) return cap.stop();
       follow.cap = cap;
       if (follow.provider === 'realtime') {
-        const res = await window.qc.asrStreamStart('follow');
-        if (stale()) return res.ok && window.qc.asrStreamStop(res.id);
-        if (!res.ok) throw new Error(res.error);
-        follow.streamId = res.id;
+        await openFollowStream(gen);
       } else {
         follow.timer = setInterval(() => {
           const samples = cap.tail(FOLLOW_TAIL_MS);
@@ -1341,6 +1389,16 @@
       setPrompterPlaying(false);
       showStatus('语音跟随：' + describeMediaError(err, 'mic'), 'error');
     }
+  }
+
+  async function openFollowStream(gen, opts) {
+    const res = await window.qc.asrStreamStart('follow', opts);
+    if (gen !== follow.gen) {
+      if (res.ok) window.qc.asrStreamStop(res.id);
+      return;
+    }
+    if (!res.ok) throw new Error(res.error);
+    follow.streamId = res.id;
   }
 
   // 看不到讲稿时就别再听了：跟随会一直上传麦克风的声音
@@ -1380,9 +1438,18 @@
     if (ev.id !== follow.streamId) return;
     if (ev.type === 'text') followText(ev.text);
     else if (ev.type === 'error') {
-      setPrompterPlaying(false);
-      showStatus(`语音跟随：${ev.message}`, 'error');
+      if (!ev.stalled) return stopFollowWith(ev.message);
+      // 没有回应也可能只是掌声、音乐，换条连接接着跟，不在演讲中途停下
+      const { gen } = follow;
+      follow.streamId = null;
+      showStatus('语音跟随：实时转写没有回应，正在重连…', 'info');
+      openFollowStream(gen, { watch: false }).catch((err) => gen === follow.gen && stopFollowWith(err.message));
     }
+  }
+
+  function stopFollowWith(message) {
+    setPrompterPlaying(false);
+    showStatus(`语音跟随：${message}`, 'error');
   }
 
   function followText(text) {
@@ -1479,6 +1546,7 @@
     $('prompterView').addEventListener('wheel', userScrolled, { passive: true });
     $('prompterFollow').addEventListener('change', (e) => {
       const on = e.target.checked; // 下面的重绘会改开关，先记下来
+      hideStatusIf(HIDDEN_FOLLOW_NOTICE);
       setPrompterPlaying(false);
       S.prompterFollow = on;
       window.qc.setSettings({ prompterFollow: on });
@@ -2212,6 +2280,12 @@
       case 'scrollDown':
         scrollActive(1);
         break;
+      case 'prompterPlayHidden': // 窗口隐藏着：匀速滚动照常，跟随会上传麦克风的声音，不在看不见的时候开始
+        if (S.prompterFollow) {
+          showStatus(HIDDEN_FOLLOW_NOTICE, 'error');
+          break;
+        }
+      // falls through
       case 'prompterPlay':
         if (state.activeTab !== 'prompter') showTab('prompter');
         setPrompterPlaying(!state.prompterPlaying);

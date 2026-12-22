@@ -452,7 +452,7 @@ function registerShortcuts() {
     listen: () => runShortcut('listen'),
     scrollUp: () => runShortcut('scrollUp'),
     scrollDown: () => runShortcut('scrollDown'),
-    prompterPlay: () => runShortcut('prompterPlay'),
+    prompterPlay: () => runShortcut(win && win.isVisible() ? 'prompterPlay' : 'prompterPlayHidden'),
     shot: () => runShortcut('shot'),
   };
   const seen = new Map();
@@ -852,13 +852,15 @@ function realtimeOptions() {
   return { url, key, model: settings.rtModel || DEFAULTS.rtModel, language: settings.asrLanguage, pauseMs: settings.pauseMs };
 }
 
-function startAsrStream(who) {
+function startAsrStream(who, watch) {
   const id = ++asrStreamSeq;
   const send = (ev) => sendToRenderer('asr:event', { id, who, ...ev });
   const stream = openAsrStream({
     ...realtimeOptions(),
+    watch,
+    onStart: () => send({ type: 'started' }),
     onText: (t) => send({ type: 'text', ...t }),
-    onError: (message) => send({ type: 'error', message }),
+    onError: (message, stalled) => send({ type: 'error', message, stalled }),
     onClose: () => {
       asrStreams.delete(id);
       send({ type: 'closed' });
@@ -1163,16 +1165,16 @@ function setupIpc() {
     return path.basename(res.filePath);
   });
 
-  handle('asr:stream-start', (_e, who) => {
+  handle('asr:stream-start', (_e, who, opts) => {
     try {
-      return { ok: true, id: startAsrStream(String(who).slice(0, 10)) };
+      return { ok: true, id: startAsrStream(String(who).slice(0, 10), !(opts && opts.watch === false)) };
     } catch (err) {
       return { ok: false, error: errMsg(err) };
     }
   });
-  ipcMain.on('asr:stream-push', (e, id, samples) => {
+  ipcMain.on('asr:stream-push', (e, id, samples, voiced) => {
     const stream = fromApp(e) && asrStreams.get(id);
-    if (stream && samples instanceof Float32Array && samples.length <= 48000) stream.push(samples);
+    if (stream && samples instanceof Float32Array && samples.length <= 48000) stream.push(samples, voiced === true);
   });
   handle('asr:stream-stop', (_e, id) => {
     const stream = asrStreams.get(id);

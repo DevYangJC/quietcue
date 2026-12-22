@@ -1,7 +1,7 @@
 {
   "name": "quietcue",
   "productName": "QuietCue",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "悬浮提词器：防录屏悬浮窗 + 实时转写 + DeepSeek 回答建议",
   "main": "src/main.js",
   "private": true,

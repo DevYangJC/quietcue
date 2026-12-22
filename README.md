@@ -68,7 +68,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 ### 跟着说话滚动
 
-在 **提词** 页打开"跟随"再点"开始跟随"，讲稿会滚到你念到的那句，念过的字变暗。允许漏字、说错和临场发挥；自己滚动后会从新位置接着跟。位置会比说话慢一两秒。离开提词页或隐藏窗口时会停止跟随，不再上传声音。
+在 **提词** 页打开"跟随"再点"开始跟随"，讲稿会滚到你念到的那句，念过的字变暗。允许漏字、说错和临场发挥；自己滚动后会从新位置接着跟。位置会比说话慢一两秒。离开提词页或隐藏窗口时会停止跟随，不再上传声音；窗口隐藏时按快捷键也不会开始跟随。
 
 ### macOS 权限
 
@@ -132,7 +132,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 也可以在设置里把转写换成其他 OpenAI 兼容接口，比如硅基流动的 `FunAudioLLM/SenseVoiceSmall`（Base URL `https://api.siliconflow.cn/v1`）。
 
-想要边说边出字，可以换成"阿里云百炼实时转写"：在百炼控制台拿到业务空间 ID 和 API Key，接口地址填 `wss://业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`。监听期间声音会持续上传，包括静音，费用以阿里云为准。DeepSeek 的语音识别目前不支持这种方式。
+想要边说边出字，可以换成"阿里云百炼实时转写"：在百炼控制台拿到业务空间 ID 和 API Key，接口地址填 `wss://业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`。监听期间声音会持续上传，包括静音，费用以阿里云为准。断线或长时间没有回应时会自动重连，并补传最近 30 秒内还没转完的声音。DeepSeek 的语音识别目前不支持这种方式。
 
 ---
 

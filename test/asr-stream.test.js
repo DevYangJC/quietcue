@@ -20,11 +20,11 @@ class FakeSocket extends EventTarget {
   }
 }
 
-function open() {
-  const log = { text: [], errors: [], closed: 0 };
+function open(opts = {}) {
+  const log = { text: [], errors: [], stalled: [], closed: 0 };
   const stream = openAsrStream({
-    url: 'wss://x/inference', key: 'k', model: 'm', language: 'zh', pauseMs: 700, WebSocketImpl: FakeSocket,
-    onText: (t) => log.text.push(t), onError: (e) => log.errors.push(e), onClose: () => log.closed++,
+    url: 'wss://x/inference', key: 'k', model: 'm', language: 'zh', pauseMs: 700, WebSocketImpl: FakeSocket, ...opts,
+    onText: (t) => log.text.push(t), onError: (e, stalled) => (log.errors.push(e), log.stalled.push(stalled)), onClose: () => log.closed++,
   });
   return { stream, ws: FakeSocket.last, log };
 }
@@ -73,6 +73,67 @@ test('实时转写：失败和断线只报一次错', () => {
   b.ws.fire('message', started);
   b.ws.fire('close');
   assert.match(b.log.errors[0], /断开/);
+});
+
+// 每 100 毫秒送一小段声音，时间跟着走
+function talk(t, stream, sec, voiced) {
+  for (let i = 0; i < sec * 10; i++) {
+    t.mock.timers.tick(100);
+    stream.push(new Float32Array(1600), voiced);
+  }
+}
+function running(t, opts) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const o = open(opts);
+  o.ws.fire('open');
+  o.ws.fire('message', started);
+  return o;
+}
+
+test('实时转写：一直有人说话却没有任何回应，判为卡死', (t) => {
+  const { stream, ws, log } = running(t);
+  talk(t, stream, 12, true);
+  assert.strictEqual(log.closed, 0);
+  talk(t, stream, 2, true);
+  assert.deepStrictEqual([log.errors, log.stalled, log.closed, ws.closed], [['实时转写没有回应'], [true], 1, true]);
+});
+
+test('实时转写：说了一句就安静下来，没有回应也能发现', (t) => {
+  const { stream, log } = running(t);
+  talk(t, stream, 4, true);
+  talk(t, stream, 10, false);
+  assert.deepStrictEqual(log.stalled, [true]);
+});
+
+test('实时转写：没人说话、短促声响、有心跳或文字时都不算卡死', (t) => {
+  const { stream, ws, log } = running(t);
+  talk(t, stream, 60, false);
+  for (let i = 0; i < 8; i++) {
+    talk(t, stream, 1, true); // 零星的咳嗽、敲键盘
+    talk(t, stream, 6, false);
+  }
+  for (const s of [{ text: '', heartbeat: true }, { text: '你好' }]) {
+    ws.fire('message', sentence(s));
+    talk(t, stream, 9, true);
+  }
+  assert.deepStrictEqual([log.errors, log.closed], [[], 0]);
+});
+
+test('实时转写：watch=false 时先不判断，收到文字后恢复，心跳不算', (t) => {
+  const { stream, ws, log } = running(t, { watch: false });
+  talk(t, stream, 30, true);
+  ws.fire('message', sentence({ text: '', heartbeat: true }));
+  talk(t, stream, 30, true);
+  assert.strictEqual(log.closed, 0);
+  ws.fire('message', sentence({ text: '你好' }));
+  talk(t, stream, 14, true);
+  assert.deepStrictEqual(log.stalled, [true]);
+});
+
+test('实时转写：结束时间缺失时用最后一个字的', () => {
+  const { stream, ws } = open({ onText: (s) => assert.strictEqual(s.endMs, 850) });
+  ws.fire('message', sentence({ text: '你好', sentence_end: true, begin_time: 10, end_time: null, words: [{ end_time: 400 }, { end_time: 850 }] }));
+  stream.close();
 });
 
 test('floatToPcm16 会截住超出范围的值', () => {
