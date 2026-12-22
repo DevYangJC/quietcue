@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 
 const { Segmenter, Downsampler } = require('../src/lib/segmenter');
 const { encodeWav } = require('../src/lib/wav');
-const { cleanTranscript, isNoise, isQuestion, similarity } = require('../src/lib/text');
+const { cleanTranscript, isNoise, isQuestion, similarity, isEcho } = require('../src/lib/text');
 const { createSSEParser } = require('../src/lib/sse');
 const { buildMessages } = require('../src/lib/prompt');
 
@@ -93,6 +93,96 @@ test('Segmenter 强制切段后，续段里很短的尾词也会保留', () => {
   assert.ok(segs[1].durationMs >= 150 && segs[1].durationMs < 1500, `tail ${segs[1].durationMs}`);
 });
 
+// 按小块喂进去，记下每个片段返回时"此刻"的位置（采样数）
+function feedTimed(seg, signal, chunk = 1365) {
+  const out = [];
+  for (let i = 0; i < signal.length; i += chunk) {
+    const end = Math.min(signal.length, i + chunk);
+    for (const s of seg.push(signal.subarray(i, end))) out.push({ s, now: end });
+  }
+  const tail = seg.flush();
+  if (tail) out.push({ s: tail, now: signal.length });
+  return out;
+}
+
+// 用 lagMs 反推出的起点，应该正好能在原始信号里找到这段采样
+function assertLagExact(signal, { s, now }) {
+  const start = Math.round(now - (s.lagMs * SR) / 1000 - s.samples.length);
+  let best = Infinity;
+  for (let d = -16; d <= 16; d++) {
+    // lagMs 取整到 1 毫秒，允许 ±16 个采样
+    if (start + d < 0) continue;
+    let diff = 0;
+    for (let i = 0; i < s.samples.length; i += 97) diff += Math.abs(signal[start + d + i] - s.samples[i]);
+    best = Math.min(best, diff);
+  }
+  assert.equal(best, 0, `起点对不上，lagMs=${s.lagMs}`);
+}
+
+test('Segmenter lagMs：正常断句时等于被裁掉的尾部静音', () => {
+  const signal = join(silence(1.5), speech(1.2), silence(1.2), speech(2), silence(1.2));
+  const segs = feedTimed(new Segmenter({ sampleRate: SR }), signal);
+  assert.equal(segs.length, 2);
+  for (const x of segs) {
+    assert.ok(x.s.lagMs >= 450 && x.s.lagMs <= 650, `lagMs ${x.s.lagMs}`);
+    assertLagExact(signal, x);
+  }
+});
+
+test('Segmenter lagMs：强制切段、flush、一次喂一大块时也准确', () => {
+  const long = join(silence(1), speech(6), silence(0.2), speech(6.5), silence(1));
+  const forced = feedTimed(new Segmenter({ sampleRate: SR, maxSegmentMs: 6500 }), long);
+  assert.ok(forced.length >= 2);
+  assert.ok(forced[0].s.lagMs > 0 && forced[0].s.lagMs <= 1600, `lagMs ${forced[0].s.lagMs}`);
+  for (const x of forced) assertLagExact(long, x);
+
+  const cutOff = join(silence(1), speech(1.5)); // 说到一半停止监听
+  const [tail] = feedTimed(new Segmenter({ sampleRate: SR }), cutOff);
+  assert.ok(tail.s.lagMs < 30, `lagMs ${tail.s.lagMs}`);
+  assertLagExact(cutOff, tail);
+
+  const whole = join(silence(1), speech(1.5), silence(3));
+  const [one] = feedTimed(new Segmenter({ sampleRate: SR }), whole, whole.length);
+  assert.ok(one.s.lagMs > 2500, `lagMs ${one.s.lagMs}`);
+  assertLagExact(whole, one);
+});
+
+test('Segmenter setMaxSilence：限制在 300~2000，并且影响断句', () => {
+  const seg = new Segmenter({ sampleRate: SR, maxSilenceMs: 900 });
+  assert.equal(seg.maxSilenceMs, 900);
+  seg.setMaxSilence(100);
+  assert.equal(seg.maxSilenceMs, 300);
+  seg.setMaxSilence(9999);
+  assert.equal(seg.maxSilenceMs, 2000);
+  seg.setMaxSilence(NaN);
+  assert.equal(seg.maxSilenceMs, 2000);
+
+  const signal = join(silence(1.5), speech(1.2), silence(1), speech(1.2), silence(3));
+  for (const [ms, count] of [[300, 2], [700, 2], [1500, 1], [2000, 1]]) {
+    const s = new Segmenter({ sampleRate: SR });
+    s.setMaxSilence(ms);
+    const segs = feedTimed(s, signal);
+    assert.equal(segs.length, count, `${ms}ms`);
+    for (const x of segs) {
+      assertLagExact(signal, x);
+      // 不管停顿设多长，尾部都只留约 200ms 静音
+      const speechMs = count === 1 ? 3400 : 1200;
+      assert.ok(x.s.durationMs <= speechMs + 300 + 260, `${ms}ms → ${x.s.durationMs}`);
+      assert.ok(x.s.durationMs >= speechMs, `${ms}ms → ${x.s.durationMs}`);
+    }
+  }
+});
+
+test('Segmenter flush 时也会裁掉尾部静音', () => {
+  const seg = new Segmenter({ sampleRate: SR });
+  seg.setMaxSilence(2000);
+  const signal = join(silence(1), speech(1.5), silence(1.5));
+  const [x] = feedTimed(seg, signal);
+  assert.ok(x.s.durationMs < 2100, `${x.s.durationMs}`);
+  assert.ok(x.s.lagMs > 1200, `${x.s.lagMs}`);
+  assertLagExact(signal, x);
+});
+
 test('Segmenter 纯静音不产生任何片段', () => {
   const seg = new Segmenter({ sampleRate: SR });
   assert.equal(feed(seg, silence(8, 0.003)).length, 0);
@@ -144,6 +234,64 @@ test('similarity 能识别外放产生的回声', () => {
   assert.ok(similarity('你们这个方案上线周期大概要多久？', '你们这个方案上线周期大概要多久') > 0.9);
   assert.ok(similarity('你们这个方案上线周期大概要多久', '方案上线周期大概要多久') > 0.6);
   assert.ok(similarity('今天天气不错', '我们来谈谈预算') < 0.3);
+});
+
+// 两路声音各过一遍真正的断句，得到 isEcho 的入参。them / me：[文字, 开始秒, 时长秒, 音量]
+function twoTracks(them, me) {
+  const [t, m] = [them, me].map(([text, at, sec, amp]) => {
+    const signal = join(silence(at), speech(sec, amp), silence(2));
+    const [{ s, now }] = feedTimed(new Segmenter({ sampleRate: SR }), signal);
+    return { text, ts: (now * 1000) / SR - s.lagMs - s.durationMs, durationMs: s.durationMs };
+  });
+  return isEcho(m, t);
+}
+
+test('isEcho：说完之后、抢答 300ms 以内的回答都保留', () => {
+  // [问, 时长, 答, 时长]，时长接近真实语速
+  const pairs = [
+    ['可以吗', 0.45, '可以', 0.35],
+    ['能做吗', 0.55, '能做', 0.45],
+    ['这个月可以上线吗', 1.35, '可以上线', 0.75],
+    ['那这个月可以上线吗', 1.6, '可以上线', 0.75],
+  ];
+  for (const [q, qSec, a, aSec] of pairs) {
+    for (const early of [-0.5, 0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3]) {
+      assert.equal(twoTracks([q, 2, qSec, 0.2], [a, 2 + qSec - early, aSec, 0.15]), false, `${q}→${a} 抢答 ${early * 1000}ms`);
+    }
+  }
+  // 原样重复对方的话，抢答 200ms 以内保留；再早就和回声分不开了
+  for (const early of [0, 0.1, 0.15, 0.2]) {
+    assert.equal(twoTracks(['行不行', 2, 0.6, 0.2], ['行不行', 2.6 - early, 0.6, 0.15]), false, `行不行 抢答 ${early * 1000}ms`);
+  }
+});
+
+test('isEcho：外放录进来的声音，延迟 0~250ms 都能认出来', () => {
+  for (const delay of [0, 0.05, 0.1, 0.15, 0.2, 0.25]) {
+    for (const amp of [0.03, 0.1]) {
+      const at = 2 + delay;
+      const label = `延迟 ${delay * 1000}ms 音量 ${amp}`;
+      assert.equal(twoTracks(['行不行', 2, 0.6, 0.2], ['行不行', at, 0.6, amp]), true, label);
+      assert.equal(twoTracks(['这个月可以上线吗', 2, 1.35, 0.2], ['这个月可以上线吗', at, 1.35, amp]), true, label);
+      // 两路识别结果略有出入
+      assert.equal(twoTracks(['那这个月可以上线吗', 2, 1.6, 0.2], ['这个月可以上线吗', at + 0.1, 1.5, amp]), true, label);
+    }
+  }
+});
+
+test('isEcho：同时说话但内容不同不算，极短的片段也不会算错', () => {
+  assert.equal(twoTracks(['那这个月可以上线吗', 2, 1.6, 0.2], ['我们先看看预算', 2, 1.6, 0.2]), false);
+  // 时长比首尾静音还短
+  const them = { text: '行不行', ts: 1000, durationMs: 200 };
+  assert.equal(isEcho({ text: '行不行', ts: 1050, durationMs: 200 }, them), true);
+  assert.equal(isEcho({ text: '行不行', ts: 1300, durationMs: 200 }, them), false);
+});
+
+test('isEcho：缺时长时只认几乎一样、时间又近的', () => {
+  const them = { text: '你们的报价是多少？', ts: 0, durationMs: 2000 };
+  assert.equal(isEcho({ text: '你们的报价是多少', ts: 11999 }, them), true);
+  assert.equal(isEcho({ text: '你们的报价是多少', ts: 12000 }, them), false);
+  assert.equal(isEcho({ text: '可以上线', ts: 500 }, { text: '那这个月可以上线吗', ts: 0 }), false);
+  assert.equal(isEcho({ text: '报价是多少', ts: 100 }, them), false); // 长度比不到 0.8
 });
 
 test('SSE 解析器处理跨块边界、\\r\\n 和注释', () => {

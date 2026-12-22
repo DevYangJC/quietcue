@@ -23,6 +23,8 @@ const {
 } = require('electron');
 const { createSSEParser } = require('./lib/sse');
 const { buildMessages } = require('./lib/prompt');
+const { withRetry, describeError, HttpError } = require('./lib/retry');
+const { clampSetting, normalizeSettings, idsToAbort } = require('./lib/settings');
 const { extractText, ExtractError, SUPPORTED_EXTS, MAX_FILE_BYTES } = require('./lib/extract');
 
 const IS_MAC = process.platform === 'darwin';
@@ -73,6 +75,7 @@ const DEFAULTS = {
   captureMic: true,
   micDeviceId: 'default',
   vadSensitivity: 0.5,
+  pauseMs: 700, // 对方停顿多久算说完一句（400~1500）
   autoAnswer: true,
   context: '',
   customPrompt: '',
@@ -85,6 +88,7 @@ const DEFAULTS = {
   prompterSpeed: 30,
   prompterFontSize: 28,
   bounds: null,
+  onboarded: false, // 是否走完新手引导
   shortcuts: { ...DEFAULT_SHORTCUTS },
 };
 
@@ -130,7 +134,7 @@ function loadSettings() {
   } catch (_) {
     raw = {};
   }
-  return { ...DEFAULTS, ...raw, shortcuts: { ...DEFAULT_SHORTCUTS, ...(raw && typeof raw.shortcuts === 'object' ? raw.shortcuts : {}) } };
+  return normalizeSettings(raw, DEFAULTS);
 }
 
 let settings = loadSettings();
@@ -604,24 +608,21 @@ async function transcribe(wav) {
   }
   const { body, contentType } = multipart(fields, { name: 'speech.wav', type: 'audio/wav', data: buf });
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await net.fetch(url, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'Content-Type': contentType },
-      body,
-      signal: AbortSignal.timeout(30000),
-    });
-    if (res.ok) {
+  try {
+    return await withRetry(async (signal) => {
+      const res = await net.fetch(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': contentType },
+        body, // Buffer 可以反复发送
+        signal,
+      });
+      if (!res.ok) throw new HttpError(res.status, await readError(res));
       const json = await res.json();
       return typeof json.text === 'string' ? json.text : '';
-    }
-    if ((res.status === 429 || res.status === 503) && attempt < 2) {
-      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
-      continue;
-    }
-    throw new Error('转写失败：' + (await readError(res)));
+    });
+  } catch (err) {
+    throw new Error('转写失败：' + describeError(err));
   }
-  return '';
 }
 
 const inflight = new Map();
@@ -831,7 +832,7 @@ function coerceSetting(k, v) {
   if (typeof def === 'boolean') return Boolean(v);
   if (typeof def === 'number') {
     const n = Number(v);
-    return Number.isFinite(n) ? n : def;
+    return clampSetting(k, Number.isFinite(n) ? n : def);
   }
   if (typeof def === 'string') return String(v == null ? '' : v).slice(0, 200000);
   return undefined;
@@ -907,7 +908,8 @@ function setupIpc() {
 
   handle('ai:ask', (_e, payload) => {
     const id = String((payload && payload.id) || Date.now()).slice(0, 64);
-    for (const [otherId, ctrl] of inflight) if (otherId !== id) ctrl.abort();
+    // 默认只留最新的回答；页面可以用 keepId 指定一个继续生成
+    for (const otherId of idsToAbort(inflight.keys(), id, payload && payload.keepId)) inflight.get(otherId).abort();
     askStream(id, payload);
     return id;
   });

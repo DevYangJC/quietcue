@@ -77,6 +77,7 @@
       this.noiseFloor = opts.initialNoise == null ? 0.002 : opts.initialNoise;
 
       this.pending = new Float32Array(0);
+      this.unread = 0; // 本次收到、还没处理到的采样数
       this.history = []; // 最近 ~5 秒每帧能量，用来估计底噪
       this.preRoll = [];
       this.frames = [];
@@ -92,6 +93,12 @@
 
     setSensitivity(v) {
       this.sensitivity = clamp(v, 0, 1);
+    }
+
+    // 停顿多久算说完一句
+    setMaxSilence(ms) {
+      if (!Number.isFinite(ms)) return;
+      this.maxSilenceMs = clamp(ms, 300, 2000);
     }
 
     threshold() {
@@ -116,17 +123,24 @@
       while (offset + this.frameSize <= data.length) {
         const frame = data.slice(offset, offset + this.frameSize);
         offset += this.frameSize;
+        this.unread = data.length - offset;
         const seg = this._processFrame(frame);
         if (seg) segments.push(seg);
       }
       this.pending = data.slice(offset);
+      this.unread = this.pending.length;
       return segments;
     }
 
     flush() {
       if (!this.inSpeech) return null;
-      this.silenceFrames = Math.max(this.silenceFrames, 0);
-      return this._finish(this.frames.length);
+      return this._finish(this._trimmedLength());
+    }
+
+    // 尾部静音只留 200ms
+    _trimmedLength() {
+      const keepTail = Math.round(200 / FRAME_MS);
+      return this.frames.length - Math.max(0, this.silenceFrames - keepTail);
     }
 
     _updateNoise(level) {
@@ -172,9 +186,7 @@
       }
 
       if (this.silenceFrames * FRAME_MS >= this.maxSilenceMs) {
-        const keepTail = Math.round(200 / FRAME_MS);
-        const trim = Math.max(0, this.silenceFrames - keepTail);
-        return this._finish(this.frames.length - trim);
+        return this._finish(this._trimmedLength());
       }
 
       if (this.frames.length * FRAME_MS >= this.maxSegmentMs) {
@@ -204,6 +216,7 @@
 
     _finish(usedCount, forced) {
       const used = this.frames.slice(0, Math.max(0, usedCount));
+      const dropped = (this.frames.length - used.length) * this.frameSize;
       const speechMs = this.speechFrames * FRAME_MS;
       const continuation = this.continuation;
       this.inSpeech = false;
@@ -223,6 +236,8 @@
         sampleRate: this.sampleRate,
         durationMs: Math.round((samples.length / this.sampleRate) * 1000),
         speechMs,
+        // 片段结尾到"现在"隔了多久：Date.now() - lagMs - durationMs 就是这句的开始时间
+        lagMs: Math.round(((dropped + this.unread) / this.sampleRate) * 1000),
       };
     }
   }

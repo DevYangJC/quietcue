@@ -2,7 +2,8 @@
   'use strict';
 
   const { encodeWav } = window.QCWav;
-  const { cleanTranscript, isNoise, isQuestion, similarity } = window.QCText;
+  const { cleanTranscript, isNoise, isQuestion, isEcho } = window.QCText;
+  const { SpeechTracker, shouldHold, switchDelayMs, appendAnswer } = window.QCAnswerPolicy;
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
 
@@ -15,9 +16,14 @@
     lastManualAt: 0,
     captures: {},
     lines: [],
+    transcriptAtBottom: true,
     answers: [],
     answerIdx: -1,
-    currentAskId: null,
+    shownAnswerId: null, // 回答区里现在画的是哪一条
+    browsing: false, // 用户手动翻到了旧的一条
+    heldNew: false, // 有新回答在后台，还没切过去
+    holdTimer: null,
+    speech: new SpeechTracker(),
     autoTimer: null,
     lastAutoLineId: null,
     activeTab: 'assist',
@@ -85,15 +91,33 @@
   let statusTimer = null;
   function showStatus(msg, kind = 'error') {
     const bar = $('statusbar');
-    bar.textContent = msg;
-    bar.className = 'statusbar' + (kind === 'info' ? ' info' : '');
-    bar.hidden = false;
+    keepPrompterScroll(() => {
+      bar.textContent = msg;
+      bar.className = 'statusbar' + (kind === 'info' ? ' info' : '');
+      bar.hidden = false;
+    });
     clearTimeout(statusTimer);
     if (kind === 'info') statusTimer = setTimeout(hideStatus, 4000);
   }
 
   function hideStatus() {
-    $('statusbar').hidden = true;
+    keepPrompterScroll(() => {
+      $('statusbar').hidden = true;
+    });
+  }
+
+  // 只收起指定的那条提示，不影响后来出现的其他提示
+  function hideStatusIf(msg) {
+    if (msg && $('statusbar').textContent === msg) hideStatus();
+  }
+
+  // 提示条会改变提词舞台的高度：同步重排并把滚动位置放回去，正在滚动的讲稿不会跳
+  function keepPrompterScroll(change) {
+    const view = $('prompterView');
+    const top = view.scrollTop;
+    change();
+    layoutPrompter();
+    if (view.scrollTop !== top) view.scrollTop = top;
   }
 
   // -------------------------------------------------------------------------
@@ -104,7 +128,8 @@
     document.documentElement.style.setProperty('--fs', `${S.fontSize || 15}px`);
     document.documentElement.style.setProperty('--prompter-fs', `${S.prompterFontSize || 28}px`);
     $('unprotectedBadge').hidden = !!S.contentProtection && !S.protectionForced;
-    $('kbdAsk').textContent = formatAccel(S.shortcuts && S.shortcuts.ask);
+    const kbd = $('kbdAsk'); // 出现第一条回答后，这段提示就不在页面里了
+    if (kbd) kbd.textContent = formatAccel(S.shortcuts && S.shortcuts.ask);
     $('btnAsk').title = `生成回答（${formatAccel(S.shortcuts && S.shortcuts.ask)}）`;
     $('btnListen').title = `开始 / 停止监听（${formatAccel(S.shortcuts && S.shortcuts.listen)}）`;
     $('btnHide').title = `隐藏窗口（${formatAccel(S.shortcuts && S.shortcuts.toggleWindow)} 再次显示）`;
@@ -120,6 +145,8 @@
       refreshMics();
     }
     if (tab === 'prompter') layoutPrompter();
+    if (tab === 'assist') restoreAnswerScroll(); // 不在助手页时切换过回答，滚动位置要补上
+    else stopSoundCheck();
   }
 
   function setupTabs() {
@@ -161,6 +188,7 @@
       who,
       stream,
       sensitivity: S.vadSensitivity,
+      maxSilenceMs: S.pauseMs,
       onSegment,
       onLevel,
       onEnded: (w) => {
@@ -182,8 +210,31 @@
     return true;
   }
 
+  // 转写和回答还缺哪些 Key，返回 [{ name: 设置项, label }]
+  function missingKeys() {
+    const has = (k) => Boolean(String(S[k] || '').trim());
+    const out = [];
+    if (!has('deepseekKey')) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
+    if (S.asrProvider === 'openai' && !has('asrKey')) out.push({ name: 'asrKey', label: '转写服务 API Key' });
+    return out;
+  }
+
+  let keyNotice = '';
+  function askForKeys(missing) {
+    keyNotice = `还没填 ${missing.map((m) => m.label).join('和')}，填好后再开始监听`;
+    showTab('settings');
+    const input = form().elements[missing[0].name];
+    input.scrollIntoView({ block: 'center' });
+    input.focus({ preventScroll: true });
+    showStatus(keyNotice, 'error');
+  }
+
   async function startListening() {
     if (state.listening || state.starting) return;
+    if (blockedByOnboard()) return;
+    const missing = missingKeys();
+    if (missing.length) return askForKeys(missing);
+    closeOnboard();
     if (!S.captureSystem && !S.captureMic) {
       showStatus('设置里两种声音来源都关掉了', 'error');
       return;
@@ -262,9 +313,15 @@
     else startListening();
   }
 
-  function onLevel(who, level, _thr, speaking) {
-    const el = $(who === 'them' ? 'meterThem' : 'meterMe');
-    if (!el) return;
+  function onLevel(who, level, thr, speaking) {
+    drawMeter($(who === 'them' ? 'meterThem' : 'meterMe'), level, speaking);
+    if (who === 'me') {
+      const them = state.captures.them;
+      state.speech.update({ me: level > thr, them: Boolean(them && them.isSpeaking()), now: Date.now() });
+    }
+  }
+
+  function drawMeter(el, level, speaking) {
     el.style.width = `${Math.min(100, Math.sqrt(level / 0.2) * 100)}%`;
     el.classList.toggle('speaking', speaking);
   }
@@ -274,33 +331,71 @@
   // -------------------------------------------------------------------------
 
   function onSegment(who, seg) {
-    const line = { id: ++lineSeq, who, ts: Date.now() - seg.durationMs, text: '', pending: true, question: false, createdAt: Date.now() };
+    const line = {
+      id: ++lineSeq,
+      who,
+      ts: Date.now() - (seg.lagMs || 0) - seg.durationMs, // 这句开始说的时间
+      durationMs: seg.durationMs,
+      text: '',
+      pending: true,
+      failed: false,
+      question: false,
+      wav: new Uint8Array(encodeWav(seg.samples, seg.sampleRate)), // 转写成功后释放，失败时留着重试
+    };
     state.lines.push(line);
     if (state.lines.length > 400) state.lines.splice(0, state.lines.length - 400);
+    transcribeLine(line);
+  }
+
+  const RETRY_FRESH_MS = 60000; // 重试成功的提问，说完不到这么久才自动回答
+  const MAX_FAILED_AUDIO = 20; // 失败的句子只留最近这么多条音频，免得一直断网时占满内存
+
+  let asrError = ''; // 最近一次转写失败的提示
+
+  async function transcribeLine(line, retrying = false) {
+    line.pending = true;
+    line.failed = false;
+    line.createdAt = Date.now();
     renderTranscript();
-    const wav = encodeWav(seg.samples, seg.sampleRate);
-    window.qc
-      .transcribe(new Uint8Array(wav))
-      .catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }))
-      .then((res) => {
-        if (!res || !res.ok) {
-          removeLine(line);
-          showStatus((res && res.error) || '转写失败', 'error');
-          return;
-        }
-        const text = cleanTranscript(res.text);
-        if (isNoise(text)) return removeLine(line);
-        if (who === 'me' && isEchoOfThem(text, line.ts)) return removeLine(line);
-        line.text = text;
-        line.pending = false;
-        line.resolvedAt = Date.now();
-        if (who === 'them') {
-          line.question = isQuestion(text);
-          dropEchoesOf(line);
-        }
-        renderTranscript();
-        if (line.question && S.autoAnswer) scheduleAuto();
-      });
+    const res = await window.qc.transcribe(line.wav).catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+    if (res && res.ok) hideStatusIf(asrError); // 转写恢复了
+    if (!state.lines.includes(line)) return; // 等待期间被清空了
+    if (!res || !res.ok) {
+      line.pending = false;
+      line.failed = true;
+      line.error = (res && res.error) || '转写失败';
+      const kept = state.lines.filter((l) => l.failed && l.wav);
+      for (const l of kept.slice(0, -MAX_FAILED_AUDIO)) l.wav = null;
+      renderTranscript();
+      asrError = line.error;
+      showStatus(asrError, 'error');
+      return;
+    }
+    line.wav = null;
+    line.text = cleanTranscript(res.text);
+    if (isNoise(line.text) || (line.who === 'me' && isEchoOfThem(line))) return removeLine(line);
+    line.pending = false;
+    line.resolvedAt = Date.now();
+    if (line.who === 'them') {
+      line.question = isQuestion(line.text);
+      dropEchoesOf(line);
+    }
+    renderTranscript();
+    // 补转写旧的一句时，不要拿它换掉用户正在看的回答
+    const stale = retrying && (!state.listening || Date.now() - line.ts - line.durationMs > RETRY_FRESH_MS);
+    if (line.question && S.autoAnswer && !stale) scheduleAuto();
+  }
+
+  function retryLine(id) {
+    const line = state.lines.find((l) => l.id === id);
+    if (!line || !line.failed || !line.wav) return;
+    hideStatusIf(line.error);
+    transcribeLine(line, true);
+  }
+
+  // 有转写结果的行；识别中和失败的不参与回声判断，也不发给 AI
+  function isReady(l) {
+    return !l.pending && !l.failed && Boolean(l.text);
   }
 
   function removeLine(line) {
@@ -310,22 +405,23 @@
   }
 
   // 外放时麦克风会把对方的声音也收进来，和系统声音那一路对比去重
-  function isEchoOfThem(text, ts) {
-    return state.lines.some((l) => l.who === 'them' && !l.pending && Math.abs(l.ts - ts) < 12000 && similarity(l.text, text) > 0.6);
+  function isEchoOfThem(meLine) {
+    return state.lines.some((l) => l.who === 'them' && isReady(l) && isEcho(meLine, l));
   }
 
   function dropEchoesOf(themLine) {
-    for (let i = state.lines.length - 1; i >= 0; i--) {
-      const l = state.lines[i];
-      if (l.who === 'me' && !l.pending && Math.abs(l.ts - themLine.ts) < 12000 && similarity(l.text, themLine.text) > 0.6) {
-        state.lines.splice(i, 1);
-      }
-    }
+    state.lines = state.lines.filter((l) => !(l.who === 'me' && isReady(l) && isEcho(l, themLine)));
+  }
+
+  function lineText(l) {
+    if (l.pending) return '识别中…';
+    if (!l.failed) return esc(l.text);
+    if (!l.wav) return '转写失败（音频已清理）';
+    return `<button class="retry" data-retry="${l.id}" title="${esc(l.error)}">转写失败，点击重试</button>`;
   }
 
   function renderTranscript() {
     const body = $('transcriptBody');
-    const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
     if (!state.lines.length) {
       body.innerHTML = '<div class="empty-hint small">实时转写会显示在这里</div>';
       return;
@@ -333,11 +429,30 @@
     body.innerHTML = state.lines
       .map((l) => {
         const cls = ['line', l.who, l.pending ? 'pending' : '', l.question ? 'question' : ''].join(' ');
-        const txt = l.pending ? '识别中…' : esc(l.text);
-        return `<div class="${cls}"><span class="t">${clock(l.ts)}</span><span class="who">${l.who === 'them' ? '对方' : '我'}</span><span class="txt">${txt}</span></div>`;
+        return `<div class="${cls}"><span class="t">${clock(l.ts)}</span><span class="who">${l.who === 'them' ? '对方' : '我'}</span><span class="txt">${lineText(l)}</span></div>`;
       })
       .join('');
-    if (nearBottom) body.scrollTop = body.scrollHeight;
+    if (state.transcriptAtBottom) body.scrollTop = body.scrollHeight;
+  }
+
+  function setupTranscript() {
+    const body = $('transcriptBody');
+    body.addEventListener('scroll', () => {
+      if (body.clientHeight) state.transcriptAtBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
+    });
+    // 窗口太矮或在别的标签页时转写区是隐藏的，重新出现时要补滚到底
+    new ResizeObserver(() => {
+      if (state.transcriptAtBottom) body.scrollTop = body.scrollHeight;
+    }).observe(body);
+    body.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-retry]');
+      if (btn) retryLine(Number(btn.dataset.retry));
+    });
+    $('btnClear').addEventListener('click', () => {
+      state.lines = [];
+      state.lastAutoLineId = null;
+      renderTranscript();
+    });
   }
 
   const AUTO_DELAY_MS = 1000; // 对方问完后等一下，确认没有接着说
@@ -359,6 +474,10 @@
       const them = state.captures.them;
       const busy = (them && them.isSpeaking()) || pendingThemLines().length > 0;
       if (busy && Date.now() - q.resolvedAt < AUTO_MAX_WAIT_MS) return scheduleAuto(500);
+      // 手动那条还在等转写、请求没发出去：等它发出去再看这句是不是已经包含在里面
+      if (state.answers.some((a) => isManualBusy(a) && !a.sent)) return scheduleAuto(500);
+      // 手动那条和正在念的那条都还在生成，先等其中一条结束，不丢掉这个提问
+      if (planAnswer('auto').kept.length > 1) return scheduleAuto(500);
       state.lastAutoLineId = q.id;
       ask({ trigger: 'auto' });
     }, delay);
@@ -379,52 +498,124 @@
   // AI 回答
   // -------------------------------------------------------------------------
 
+  // 用户手动发起（按钮、快捷键、输入框）、还没生成完的回答
+  function isManualBusy(a) {
+    return isActive(a) && a.trigger !== 'auto';
+  }
+
+  // 从什么时候开始算"安静"：用户最后说话的时间；手动的回答刚生成完也留同样久，免得一写完就被换掉
+  function quietSince(shown) {
+    const endedAt = shown && shown.trigger !== 'auto' && shown.text && shown.endedAt;
+    return Math.max(state.speech.lastSpokeAt, endedAt || 0);
+  }
+
+  // 新回答要不要先放后台（hold），以及哪些进行中的回答要让它继续（kept）：
+  // 自动回答不打断用户手动发起的，暂存时也不打断正在看的那条
+  function planAnswer(trigger) {
+    const shown = state.answers[state.answerIdx];
+    const hold = shouldHold({
+      trigger,
+      manualBusy: isManualBusy(shown),
+      hasText: Boolean(shown && shown.text),
+      browsing: state.browsing,
+      lastSpokeAt: quietSince(shown),
+      now: Date.now(),
+    });
+    const kept = trigger === 'auto' ? state.answers.filter((a) => isManualBusy(a) || (hold && a === shown && isActive(a))) : [];
+    return { hold, kept };
+  }
+
   async function ask({ trigger = 'manual', extra = '' } = {}) {
-    const current = state.answers.find((a) => a.id === state.currentAskId);
-    if (trigger === 'auto') {
-      // 自动回答不抢用户手动发起、还没生成完的回答
-      if (isActive(current) && current.trigger !== 'auto') return;
-    } else {
+    // 手动生成针对的就是对方最近的话，不用再自动回答一次；输入框问的是另一件事，对方的提问照常自动回答
+    if (trigger === 'manual') {
       clearTimeout(state.autoTimer);
       state.lastManualAt = Date.now();
     }
-    const hasContent = state.lines.some((l) => l.text || l.pending);
+    const hasContent = state.lines.some((l) => isReady(l) || l.pending);
     if (!hasContent && !extra) {
       showStatus('还没有对话内容：先开始监听，或在下方输入问题', 'info');
       return;
     }
-    if (state.currentAskId) window.qc.cancelAsk(state.currentAskId);
+    const { hold, kept } = planAnswer(trigger); // kept 最多一条，所以最多同时生成两条
+    for (const a of state.answers) if (isActive(a) && !kept.includes(a)) cancelAnswer(a);
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const answer = { id, text: '', status: 'waiting', ts: Date.now(), trigger, question: extra };
-    state.answers.push(answer);
-    if (state.answers.length > 40) state.answers.shift();
-    state.answerIdx = state.answers.length - 1;
-    state.currentAskId = id;
-    renderAnswer();
+    const answer = { id, text: '', status: 'waiting', ts: Date.now(), trigger, question: extra, scrollTop: 0 };
+    Object.assign(state, appendAnswer(state.answers, state.answerIdx, answer, hold));
+    if (hold) {
+      state.heldNew = true;
+      renderAnswerNav();
+    } else {
+      showAnswer(state.answers.length - 1);
+    }
 
     // 手动生成时，对方那句可能还在转写，稍等一下（最多 3 秒）
     if (trigger === 'manual') {
       await waitForPendingThem(3000);
       state.lastManualAt = Date.now();
-      if (state.currentAskId !== id) return; // 等待期间又发起了新的
+      if (!isActive(answer)) return; // 等待期间被取消，或又发起了新的
     }
     const transcript = state.lines
-      .filter((l) => !l.pending && l.text)
+      .filter(isReady)
       .slice(-80)
       .map(({ who, ts, text }) => ({ who, ts, text }));
     if (!transcript.length && !extra) {
       answer.status = 'error';
       answer.error = '还没有转写出内容';
-      state.currentAskId = null;
-      renderAnswer();
+      refreshAnswer(answer);
       return;
     }
     if (!extra) {
       const lastThem = [...transcript].reverse().find((l) => l.who === 'them');
       answer.question = (lastThem && lastThem.text) || '';
-      renderAnswer();
+      refreshAnswer(answer);
     }
-    await window.qc.ask({ id, transcript, extra });
+    answer.sent = true;
+    await window.qc.ask({ id, transcript, extra, keepId: kept.length ? kept[0].id : undefined });
+  }
+
+  function cancelAnswer(a) {
+    window.qc.cancelAsk(a.id);
+    // 还没出字的直接标记：请求可能还没发出去，等不到主进程的取消事件
+    if (a.status === 'waiting') a.status = 'cancelled';
+  }
+
+  // 切到某一条；byUser 表示用户自己翻的，翻到旧的就停在那里，直到他翻回最新
+  function showAnswer(idx, byUser = false) {
+    state.answerIdx = idx;
+    if (idx === state.answers.length - 1) {
+      state.browsing = false;
+      state.heldNew = false;
+      clearTimeout(state.holdTimer);
+    } else if (byUser) {
+      state.browsing = true;
+    }
+    renderAnswer();
+  }
+
+  // 后台有新回答时，看现在能不能切过去。回答有进展、或到了该再判断的时间就调用一次
+  function trySwitchToNew() {
+    clearTimeout(state.holdTimer);
+    if (!state.heldNew) return;
+    const last = state.answers.length - 1;
+    const next = state.answers[last];
+    const shown = state.answers[state.answerIdx];
+    const delay = switchDelayMs({
+      manualBusy: isManualBusy(shown),
+      browsing: state.browsing,
+      nextReady: Boolean(next.text) && ['streaming', 'done'].includes(next.status),
+      lastSpokeAt: quietSince(shown),
+      lastVoicedAt: state.speech.lastVoicedAt,
+      now: Date.now(),
+    });
+    if (delay === 0) showAnswer(last);
+    else if (delay !== Infinity) state.holdTimer = setTimeout(trySwitchToNew, delay);
+  }
+
+  // 内容变了的那条正显示着就重画，否则只更新翻页和提示
+  function refreshAnswer(a) {
+    if (state.answers[state.answerIdx] === a) renderAnswer();
+    else renderAnswerNav();
+    trySwitchToNew();
   }
 
   let renderQueued = false;
@@ -439,7 +630,7 @@
 
   function onAiEvent(ev) {
     const a = state.answers.find((x) => x.id === ev.id);
-    if (!a) return;
+    if (!isActive(a)) return;
     switch (ev.type) {
       case 'delta':
         a.text += ev.text;
@@ -462,9 +653,10 @@
       default:
         return;
     }
-    if (!isActive(a) && state.currentAskId === a.id) state.currentAskId = null;
+    if (!isActive(a)) a.endedAt = Date.now();
     if (state.answers[state.answerIdx] === a) queueRenderAnswer();
     else renderAnswerNav();
+    trySwitchToNew();
   }
 
   function inlineMd(s) {
@@ -516,6 +708,28 @@
     $('btnPrev').disabled = state.answerIdx <= 0;
     $('btnNext').disabled = state.answerIdx >= n - 1;
     $('btnCopy').disabled = !(n && state.answers[state.answerIdx].text);
+    renderNewAnswerTip();
+  }
+
+  // 新回答在后台时的提示，点击切过去
+  function renderNewAnswerTip() {
+    const btn = $('btnNewAnswer');
+    const a = state.answers[state.answers.length - 1];
+    btn.hidden = !state.heldNew || !a || a.status === 'cancelled';
+    if (btn.hidden) return;
+    const q = a.question ? `：${a.question.slice(0, 16)}${a.question.length > 16 ? '…' : ''}` : '';
+    btn.textContent = `${a.status === 'error' ? '新回答出错了' : '有新回答'}${q}`;
+  }
+
+  function updateMoreTip() {
+    const body = $('answerBody');
+    $('btnMore').hidden = !state.shownAnswerId || body.scrollHeight - body.scrollTop - body.clientHeight < 12;
+  }
+
+  function restoreAnswerScroll() {
+    const a = state.answers[state.answerIdx];
+    if (a) $('answerBody').scrollTop = a.scrollTop || 0;
+    updateMoreTip();
   }
 
   function renderAnswer() {
@@ -526,7 +740,6 @@
       $('answerMeta').textContent = '';
       return;
     }
-    const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
     let html;
     if (a.status === 'waiting') html = '<p class="thinking">正在生成…</p>';
     else if (a.status === 'thinking' && !a.text) html = '<p class="thinking">思考中…</p>';
@@ -542,33 +755,41 @@
     const label = { auto: '自动', manual: '手动', typed: '提问' }[a.trigger] || '';
     const q = a.question ? `「${a.question.slice(0, 26)}${a.question.length > 26 ? '…' : ''}」` : '';
     $('answerMeta').textContent = `${label} · ${clock(a.ts)} ${q}`;
-    if (a.status === 'streaming' && nearBottom) body.scrollTop = body.scrollHeight;
+    // 生成过程中不自动滚动，第一句一直在眼前；换了一条才定位：新的从顶部开始，看过的回到原来的位置
+    if (state.shownAnswerId !== a.id) {
+      state.shownAnswerId = a.id;
+      restoreAnswerScroll();
+    }
+    updateMoreTip();
+  }
+
+  function setupAnswer() {
+    const body = $('answerBody');
+    body.addEventListener('scroll', () => {
+      const a = state.answers[state.answerIdx];
+      if (a && a.id === state.shownAnswerId && body.clientHeight) a.scrollTop = body.scrollTop;
+      updateMoreTip();
+    });
+    new ResizeObserver(updateMoreTip).observe(body);
+    $('btnMore').addEventListener('click', () => body.scrollBy({ top: body.clientHeight * 0.8, behavior: 'smooth' }));
+    $('btnNewAnswer').addEventListener('click', () => showAnswer(state.answers.length - 1));
+    $('btnPrev').addEventListener('click', () => {
+      if (state.answerIdx > 0) showAnswer(state.answerIdx - 1, true);
+    });
+    $('btnNext').addEventListener('click', () => {
+      if (state.answerIdx < state.answers.length - 1) showAnswer(state.answerIdx + 1, true);
+    });
   }
 
   function setupAssist() {
     $('btnListen').addEventListener('click', toggleListening);
     $('btnAsk').addEventListener('click', () => ask({ trigger: 'manual' }));
     $('autoAnswer').addEventListener('change', async (e) => {
-      S = await window.qc.setSettings({ autoAnswer: e.target.checked });
+      S = { ...(await window.qc.setSettings({ autoAnswer: e.target.checked })), ...pendingPatch };
       syncFormValue('autoAnswer');
     });
-    $('btnClear').addEventListener('click', () => {
-      state.lines = [];
-      state.lastAutoLineId = null;
-      renderTranscript();
-    });
-    $('btnPrev').addEventListener('click', () => {
-      if (state.answerIdx > 0) {
-        state.answerIdx--;
-        renderAnswer();
-      }
-    });
-    $('btnNext').addEventListener('click', () => {
-      if (state.answerIdx < state.answers.length - 1) {
-        state.answerIdx++;
-        renderAnswer();
-      }
-    });
+    setupTranscript();
+    setupAnswer();
     $('btnCopy').addEventListener('click', async () => {
       const a = state.answers[state.answerIdx];
       if (!a || !a.text) return;
@@ -589,15 +810,17 @@
     });
     $('statusbar').addEventListener('click', hideStatus);
     document.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || e.isComposing || !state.currentAskId) return;
-      const a = state.answers.find((x) => x.id === state.currentAskId);
-      window.qc.cancelAsk(state.currentAskId);
-      if (a && a.status === 'waiting') {
-        // 还在等转写、请求没发出去
-        a.status = 'cancelled';
-        state.currentAskId = null;
-        renderAnswer();
+      if (e.key !== 'Escape' || e.isComposing) return;
+      // 先取消正在看的这条；它已经生成完了，才取消后台那条
+      const shown = state.answers[state.answerIdx];
+      const a = isActive(shown) ? shown : state.answers.find(isActive);
+      if (!a) return;
+      cancelAnswer(a);
+      if (a !== shown && a === state.answers[state.answers.length - 1]) {
+        state.heldNew = false; // 后台那条不要了，提示也收起
+        clearTimeout(state.holdTimer);
       }
+      refreshAnswer(a);
     });
     setupDragDrop();
   }
@@ -788,8 +1011,11 @@
     const h = stage.clientHeight;
     if (!h) return;
     const fs = Number(S.prompterFontSize) || 28;
-    view.style.paddingTop = `${Math.max(0, Math.round(h * 0.33 - fs * 0.75))}px`;
-    view.style.paddingBottom = `${Math.round(h * 0.67)}px`;
+    // 提示条出现时舞台从底部变矮：引导带仍按没有提示条时的高度定位，讲稿就不会移动
+    const guide = Math.round((h + $('statusbar').offsetHeight) * 0.33);
+    stage.style.setProperty('--guide-top', `${guide}px`);
+    view.style.paddingTop = `${Math.max(0, Math.round(guide - fs * 0.75))}px`;
+    view.style.paddingBottom = `${h - guide}px`;
   }
 
   function renderPrompter() {
@@ -902,6 +1128,7 @@
 
   function updateSettingLabels() {
     $('sensValue').textContent = Math.round((S.vadSensitivity || 0) * 100) + '%';
+    $('pauseValue').textContent = `${((S.pauseMs || 700) / 1000).toFixed(2).replace(/0$/, '')} 秒`;
     $('opacityValue').textContent = Math.round((S.opacity || 1) * 100) + '%';
     $('fontValue').textContent = (S.fontSize || 15) + 'px';
     $('asrOpenaiFields').hidden = S.asrProvider !== 'openai';
@@ -954,6 +1181,10 @@
     if ('vadSensitivity' in patch) {
       for (const cap of Object.values(state.captures)) cap.setSensitivity(S.vadSensitivity);
     }
+    if ('pauseMs' in patch) {
+      for (const cap of Object.values(state.captures)) cap.setMaxSilence(S.pauseMs);
+    }
+    if (!missingKeys().length) hideStatusIf(keyNotice);
     // 和本次监听开始时的声音来源对比
     const src = state.listenSources;
     if (state.listening && src && ['captureMic', 'captureSystem', 'micDeviceId'].some((k) => k in patch && src[k] !== S[k])) {
@@ -991,11 +1222,13 @@
     $('permBox').hidden = false;
     const st = await window.qc.permStatus();
     const label = { granted: '已授权', denied: '未授权', 'not-determined': '未询问', restricted: '受限', unknown: '未知' };
-    for (const [key, id] of [['mic', 'permMic'], ['screen', 'permScreen']]) {
-      const el = $(id);
-      el.textContent = label[st[key]] || st[key];
-      el.className = st[key] === 'granted' ? 'ok' : st[key] === 'denied' ? 'bad' : '';
-    }
+    document.querySelectorAll('[data-perm-state]').forEach((el) => {
+      const v = st[el.dataset.permState];
+      el.textContent = label[v] || v;
+      el.className = v === 'granted' ? 'ok' : v === 'denied' ? 'bad' : '';
+    });
+    onboard.perms = st;
+    renderOnboard();
   }
 
   async function refreshMics() {
@@ -1021,7 +1254,8 @@
     if (Object.keys(pendingPatch).length) {
       const patch = { ...pendingPatch };
       for (const k of Object.keys(pendingPatch)) delete pendingPatch[k];
-      S = await window.qc.setSettings(patch);
+      S = { ...(await window.qc.setSettings(patch)), ...pendingPatch };
+      onSettingsChanged(patch);
     }
     const res = await fn();
     out.className = 'test-result ' + (res.ok ? 'ok' : 'err');
@@ -1048,7 +1282,7 @@
     $('shortcutList').addEventListener('change', async (e) => {
       const key = e.target.dataset.shortcut;
       if (!key) return;
-      S = await window.qc.setSettings({ shortcuts: { [key]: e.target.value.trim() } });
+      S = { ...(await window.qc.setSettings({ shortcuts: { [key]: e.target.value.trim() } })), ...pendingPatch };
       state.shortcutErrors = ((await window.qc.getState()) || {}).shortcutErrors || {};
       applyLook();
       renderShortcutInputs(true);
@@ -1063,12 +1297,217 @@
       })
     );
 
-    f.querySelectorAll('[data-perm]').forEach((btn) => btn.addEventListener('click', () => window.qc.openPrivacy(btn.dataset.perm)));
+    document.querySelectorAll('[data-perm]').forEach((btn) => btn.addEventListener('click', () => window.qc.openPrivacy(btn.dataset.perm)));
     $('btnImportContext').addEventListener('click', importContextFiles);
     $('btnRelaunch').addEventListener('click', () => window.qc.relaunch());
+    $('btnReplayGuide').addEventListener('click', () => openOnboard(1));
     $('btnQuit').addEventListener('click', () => window.qc.quit());
     $('btnTestDeepseek').addEventListener('click', () => runTest('btnTestDeepseek', 'testDeepseekResult', () => window.qc.testDeepseek()));
     $('btnTestAsr').addEventListener('click', () => runTest('btnTestAsr', 'testAsrResult', () => window.qc.testAsr()));
+  }
+
+  // -------------------------------------------------------------------------
+  // 首次使用引导
+  // -------------------------------------------------------------------------
+
+  const ONBOARD_STEPS = 4;
+  const ONBOARD_STEP_KEY = 'qc.onboardStep'; // 重启后回到哪一步（macOS 授权后要重启）
+  const onboard = { step: 0, perms: null, timer: null }; // step 0 表示没在显示
+
+  // 使用须知还没确认过：带用户回引导，不开始监听、不生成
+  function blockedByOnboard() {
+    if (S.onboarded || params.get('demo')) return false;
+    showTab('assist');
+    if (!onboard.step) openOnboard(1);
+    showStatus('先看完引导最后一步的使用须知，再开始使用', 'info');
+    return true;
+  }
+
+  function openOnboard(step) {
+    showTab('assist');
+    $('panel-assist').classList.add('onboarding');
+    $('onboard').hidden = false;
+    $('obKey').value = S.deepseekKey || '';
+    $('obAgree').checked = !!S.onboarded;
+    showOnboardStep(step);
+  }
+
+  function closeOnboard() {
+    if (!onboard.step) return;
+    leaveOnboardStep();
+    onboard.step = 0;
+    localStorage.removeItem(ONBOARD_STEP_KEY);
+    $('panel-assist').classList.remove('onboarding');
+    $('onboard').hidden = true;
+    restoreAnswerScroll();
+  }
+
+  function leaveOnboardStep() {
+    stopSoundCheck();
+    clearInterval(onboard.timer);
+  }
+
+  function showOnboardStep(step) {
+    leaveOnboardStep();
+    onboard.step = step;
+    if (!S.onboarded) localStorage.setItem(ONBOARD_STEP_KEY, step);
+    document.querySelectorAll('.ob-step').forEach((el) => {
+      el.hidden = Number(el.dataset.step) !== step;
+    });
+    $('obBody').scrollTop = 0;
+    if (step === 2) {
+      refreshPerms();
+      onboard.timer = setInterval(refreshPerms, 2000); // 用户在系统设置里改了，这里跟着更新
+    }
+    if (step === 4) $('obAsrName').textContent = S.asrProvider === 'openai' ? `你选的转写服务（${S.asrBaseUrl}）` : ' DeepSeek ';
+    renderOnboard();
+  }
+
+  function renderOnboard() {
+    const { step, perms } = onboard;
+    if (!step) return;
+    $('obProgress').textContent = `${step} / ${ONBOARD_STEPS}`;
+    $('btnObClose').hidden = !S.onboarded; // 第一次必须走到使用须知
+    $('btnObPrev').hidden = step === 1;
+    document.querySelectorAll('[data-grant]').forEach((btn) => {
+      btn.hidden = Boolean(perms && perms[btn.dataset.grant] === 'granted');
+    });
+    const last = step === ONBOARD_STEPS;
+    const done =
+      step === 1 ? Boolean(S.deepseekKey) : step === 2 ? !isMac() || Boolean(perms && perms.mic === 'granted' && perms.screen === 'granted') : true;
+    const next = $('btnObNext');
+    next.textContent = last ? '开始使用' : done ? '下一步' : '跳过这步';
+    next.classList.toggle('primary', done);
+    next.disabled = last && !$('obAgree').checked;
+  }
+
+  async function finishOnboard() {
+    S = { ...(await window.qc.setSettings({ onboarded: true })), ...pendingPatch };
+    closeOnboard();
+  }
+
+  async function grantPerm(which) {
+    if (which === 'mic') {
+      const st = await window.qc.permStatus();
+      if (st.mic === 'not-determined') await window.qc.askMic();
+      else await window.qc.openPrivacy('mic');
+    } else {
+      // 真的请求一次，系统才会把本应用列进"屏幕与系统录音"；拿到的声音马上释放
+      try {
+        window.QCAudio.stopTracks(await window.QCAudio.openSystemAudio());
+      } catch (_) {
+        await window.qc.openPrivacy('screen');
+      }
+    }
+    refreshPerms();
+  }
+
+  // 试音：只用采集模块的音量回调，断出来的句子直接丢掉，不会上传
+  const soundCheck = { gen: 0, on: false, caps: [] };
+
+  function stopSoundCheck() {
+    soundCheck.gen++;
+    soundCheck.on = false;
+    for (const cap of soundCheck.caps) cap.stop();
+    soundCheck.caps = [];
+    $('btnObSound').textContent = '开始试音';
+  }
+
+  async function startSoundCheck() {
+    if (state.listening || state.starting) {
+      $('obSoundError').textContent = '正在监听，先停止监听再试音';
+      return;
+    }
+    const gen = ++soundCheck.gen;
+    const stale = () => gen !== soundCheck.gen;
+    soundCheck.on = true;
+    $('btnObSound').textContent = '停止试音';
+    $('obSoundError').textContent = '';
+    const errors = [];
+    const sources = [
+      { who: 'them', name: '系统声音', kind: 'screen', enabled: S.captureSystem, meter: 'obMeterThem', heard: 'obHeardThem', open: () => window.QCAudio.openSystemAudio() },
+      {
+        who: 'me',
+        name: '麦克风',
+        kind: 'mic',
+        enabled: S.captureMic,
+        meter: 'obMeterMe',
+        heard: 'obHeardMe',
+        open: async () => {
+          if (isMac() && !(await window.qc.askMic())) throw Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+          return (await window.QCAudio.openMic(S.micDeviceId)).stream;
+        },
+      },
+    ];
+    for (const src of sources) {
+      const heard = $(src.heard);
+      heard.classList.remove('ok');
+      if (!src.enabled) {
+        heard.textContent = '设置里已关闭';
+        continue;
+      }
+      heard.textContent = '等待声音…';
+      try {
+        const stream = await src.open();
+        if (stale()) return window.QCAudio.stopTracks(stream);
+        const cap = new window.QCAudio.StreamCapture({
+          who: src.who,
+          stream,
+          sensitivity: S.vadSensitivity,
+          onSegment: () => {},
+          onLevel: (_who, level, _thr, speaking) => {
+            drawMeter($(src.meter), level, speaking);
+            if (speaking) {
+              heard.textContent = '有声音';
+              heard.classList.add('ok');
+            }
+          },
+        });
+        soundCheck.caps.push(cap); // 先登记再启动，启动途中离开也能释放
+        await cap.start();
+        if (stale()) return;
+      } catch (err) {
+        if (stale()) return;
+        heard.textContent = '没打开';
+        errors.push(`${src.name}：${describeMediaError(err, src.kind)}`);
+      }
+    }
+    $('obSoundError').textContent = errors.join('；');
+    if (errors.length && !soundCheck.caps.some((c) => c.started)) stopSoundCheck();
+  }
+
+  function setupOnboard() {
+    $('obKey').addEventListener('input', (e) => {
+      S.deepseekKey = e.target.value.trim();
+      pendingPatch.deepseekKey = S.deepseekKey;
+      syncFormValue('deepseekKey');
+      flushPatch();
+      renderOnboard();
+    });
+    $('btnObTest').addEventListener('click', () => runTest('btnObTest', 'obTestResult', () => window.qc.testDeepseek()));
+    document.querySelectorAll('[data-grant]').forEach((btn) => btn.addEventListener('click', () => grantPerm(btn.dataset.grant)));
+    $('btnObRelaunch').addEventListener('click', () => {
+      localStorage.setItem(ONBOARD_STEP_KEY, onboard.step);
+      window.qc.relaunch();
+    });
+    $('btnObSound').addEventListener('click', () => (soundCheck.on ? stopSoundCheck() : startSoundCheck()));
+    $('obAgree').addEventListener('change', renderOnboard);
+    $('btnObPrev').addEventListener('click', () => showOnboardStep(onboard.step - 1));
+    $('btnObNext').addEventListener('click', () => (onboard.step < ONBOARD_STEPS ? showOnboardStep(onboard.step + 1) : finishOnboard()));
+    $('btnObClose').addEventListener('click', closeOnboard);
+  }
+
+  // 启动时：没看过引导，或看到一半为了授权重启过，就接着上次那一步
+  async function resumeOnboard() {
+    const saved = Number(localStorage.getItem(ONBOARD_STEP_KEY));
+    if (S.onboarded && !saved) return;
+    let step = Math.min(ONBOARD_STEPS, Math.max(1, saved || 1));
+    if (step === 2 && isMac()) {
+      const st = await window.qc.permStatus();
+      if (st.mic === 'granted' && st.screen === 'granted') step = 3; // 权限已经齐了，直接试音
+    }
+    if (S.onboarded) localStorage.removeItem(ONBOARD_STEP_KEY);
+    openOnboard(step);
   }
 
   // -------------------------------------------------------------------------
@@ -1078,6 +1517,8 @@
   function onShortcut(action) {
     switch (action) {
       case 'ask':
+        if (blockedByOnboard()) break;
+        closeOnboard();
         if (state.activeTab !== 'assist') showTab('assist');
         ask({ trigger: 'manual' });
         break;
@@ -1174,6 +1615,7 @@
     state.starting = false;
     state.listening = true;
     state.listenSources = { captureMic: false, captureSystem: true, micDeviceId: S.micDeviceId };
+    closeOnboard(); // 测试直接看助手页
     await addCapture('them', dest.stream, gen);
     updateListenUI();
     src.onended = () => setTimeout(() => {
@@ -1196,6 +1638,7 @@
     setupAssist();
     setupPrompter();
     setupSettings();
+    setupOnboard();
     fillSettingsForm();
     window.qc.onAiEvent(onAiEvent);
     window.qc.onShortcut(onShortcut);
@@ -1204,9 +1647,10 @@
     onAppState(await window.qc.getState());
     window.__qcShortcut = onShortcut;
     renderAnswerNav();
+    if (params.get('demo')) loadDemo();
+    else await resumeOnboard();
     const tab = params.get('tab');
     if (tab) showTab(tab);
-    if (params.get('demo')) loadDemo();
   }
 
   init();

@@ -34,8 +34,10 @@
           <p>也可以随时按 <kbd id="kbdAsk">⌘⇧↵</kbd> 手动生成，或在下方输入问题。</p>
         </div>
       </div>
+      <button class="new-answer" id="btnNewAnswer" hidden></button>
       <div class="answer-foot">
         <span class="answer-meta" id="answerMeta"></span>
+        <button class="mini more-below" id="btnMore" title="向下滚动" hidden>下面还有 ↓</button>
         <div class="answer-nav">
           <button class="mini" id="btnPrev" title="上一条">‹</button>
           <span id="answerIndex"></span>
@@ -69,7 +71,76 @@
     <section class="composer">
       <input id="askInput" type="text" placeholder="输入问题，回车问 AI…" autocomplete="off" />
     </section>
-    <div class="statusbar" id="statusbar" hidden></div>
+
+    <!-- 首次使用引导：显示时盖住助手页的其他内容 -->
+    <section class="onboard" id="onboard" hidden>
+      <div class="onboard-head">
+        <span>使用引导 · <span id="obProgress"></span></span>
+        <button type="button" class="link" id="btnObClose">退出引导</button>
+      </div>
+      <div class="onboard-body" id="obBody">
+        <div class="ob-step" data-step="1">
+          <h2>填 DeepSeek API Key</h2>
+          <p>转写和回答默认都用它。到 <span class="selectable">platform.deepseek.com</span> 注册并创建一个 Key，粘贴到这里。</p>
+          <label class="field">
+            <span>API Key</span>
+            <input type="password" id="obKey" placeholder="sk-…" spellcheck="false" autocomplete="off" />
+          </label>
+          <div class="test-row">
+            <button type="button" class="btn small" id="btnObTest">测试连接</button>
+            <span class="test-result" id="obTestResult"></span>
+          </div>
+          <p class="hint">Key 保存在本机。想换别的转写服务，之后到"设置"里改。</p>
+        </div>
+
+        <div class="ob-step" data-step="2" hidden>
+          <h2>打开权限</h2>
+          <div class="mac-only">
+            <div class="perm">
+              <div class="perm-row"><span>麦克风（听你说话）</span><b data-perm-state="mic"></b><button type="button" class="mini" data-grant="mic">授权</button></div>
+              <div class="perm-row"><span>屏幕与系统录音（听对方说话）</span><b data-perm-state="screen"></b><button type="button" class="mini" data-grant="screen">授权</button></div>
+            </div>
+            <p class="hint">macOS 抓系统声音要用"屏幕与系统录音"权限，只取声音，不保存画面。在系统设置里勾上 QuietCue 后，要重启本应用才生效，重启后会回到这里。</p>
+            <button type="button" class="btn small" id="btnObRelaunch">重启应用</button>
+          </div>
+          <div class="win-only">
+            <p>系统声音不需要额外权限，但只采集 Windows 的<b>默认播放设备</b>：会议软件的扬声器要选成和系统默认输出同一个设备。</p>
+            <p>麦克风：在 Windows 设置 → 隐私和安全性 → 麦克风 里，允许桌面应用访问。</p>
+            <div class="test-row">
+              <button type="button" class="btn small" data-perm="sound">打开声音设置</button>
+              <button type="button" class="btn small" data-perm="mic">打开麦克风权限</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ob-step" data-step="3" hidden>
+          <h2>试一下声音</h2>
+          <p>点"开始试音"，放一段视频或音乐，看"对方"会不会动；再说句话，看"我"会不会动。</p>
+          <div class="ob-meters">
+            <span class="meter-label them">对方</span><span class="meter"><i id="obMeterThem"></i></span><span class="ob-heard" id="obHeardThem"></span>
+            <span class="meter-label me">我</span><span class="meter"><i id="obMeterMe"></i></span><span class="ob-heard" id="obHeardMe"></span>
+          </div>
+          <button type="button" class="btn small" id="btnObSound">开始试音</button>
+          <p class="test-result err" id="obSoundError"></p>
+          <p class="hint">只在本机检测音量，不会上传任何声音。离开这一步就会停止。</p>
+        </div>
+
+        <div class="ob-step" data-step="4" hidden>
+          <h2>使用须知</h2>
+          <ul>
+            <li>监听时，说话的声音片段会上传到<span id="obAsrName"></span>转成文字，静音不上传。</li>
+            <li>转写出来的文字和你填的背景资料会发给 DeepSeek，用来生成回答。</li>
+            <li>录制前要告知对方并征得同意，遵守当地法律。</li>
+            <li>遵守公司、学校、考试和面试的规定；不允许使用辅助工具的场合不要用。</li>
+          </ul>
+          <label class="check"><input type="checkbox" id="obAgree" /><span>我已了解，会遵守以上要求</span></label>
+        </div>
+      </div>
+      <div class="onboard-foot">
+        <button type="button" class="btn small" id="btnObPrev">上一步</button>
+        <button type="button" class="btn small" id="btnObNext"></button>
+      </div>
+    </section>
   </main>
 
   <!-- 提词 -->
@@ -161,13 +232,19 @@
           <select name="micDeviceId" id="micSelect"><option value="default">系统默认</option></select>
         </label>
         <label class="field">
-          <span>断句灵敏度 <em id="sensValue"></em></span>
+          <span>收音灵敏度 <em id="sensValue"></em></span>
           <input type="range" name="vadSensitivity" min="0" max="1" step="0.05" />
         </label>
+        <p class="hint">环境吵就调低，说话声音小就调高。</p>
+        <label class="field">
+          <span>停顿多久算说完 <em id="pauseValue"></em></span>
+          <input type="range" name="pauseMs" min="400" max="1500" step="50" />
+        </label>
+        <p class="hint">一句话被切成几段就调长，出字和回答太慢就调短。</p>
         <p class="hint">外放时麦克风会收进对方的声音，已做去重；戴耳机效果最好。</p>
         <div class="perm" id="permBox" hidden>
-          <div class="perm-row"><span>麦克风权限</span><b id="permMic"></b><button type="button" class="mini" data-perm="mic">打开系统设置</button></div>
-          <div class="perm-row"><span>屏幕与系统录音权限</span><b id="permScreen"></b><button type="button" class="mini" data-perm="screen">打开系统设置</button></div>
+          <div class="perm-row"><span>麦克风权限</span><b data-perm-state="mic"></b><button type="button" class="mini" data-perm="mic">打开系统设置</button></div>
+          <div class="perm-row"><span>屏幕与系统录音权限</span><b data-perm-state="screen"></b><button type="button" class="mini" data-perm="screen">打开系统设置</button></div>
           <p class="hint">macOS 抓系统声音要用"屏幕与系统录音"权限。授权后需要重启本应用。<button type="button" class="link" id="btnRelaunch">立即重启</button></p>
         </div>
       </fieldset>
@@ -215,15 +292,19 @@
       </fieldset>
 
       <div class="settings-foot">
+        <button type="button" class="link" id="btnReplayGuide">重新查看引导</button>
         <span class="saved" id="savedTip">已自动保存</span>
         <button type="button" class="btn small danger" id="btnQuit">退出 QuietCue</button>
       </div>
     </form>
   </main>
 
+  <div class="statusbar" id="statusbar" role="status" hidden></div>
+
   <script src="../lib/segmenter.js"></script>
   <script src="../lib/wav.js"></script>
   <script src="../lib/text.js"></script>
+  <script src="answer-policy.js"></script>
   <script src="audio.js"></script>
   <script src="app.js"></script>
 </body>

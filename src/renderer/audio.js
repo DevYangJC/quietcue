@@ -42,13 +42,13 @@
   }
 
   class StreamCapture {
-    constructor({ who, stream, sensitivity, onSegment, onLevel, onEnded }) {
+    constructor({ who, stream, sensitivity, maxSilenceMs, onSegment, onLevel, onEnded }) {
       this.who = who;
       this.stream = stream;
       this.onSegment = onSegment;
       this.onLevel = onLevel || (() => {});
       this.onEnded = onEnded || (() => {});
-      this.segmenter = new Segmenter({ sampleRate: 16000, sensitivity });
+      this.segmenter = new Segmenter({ sampleRate: 16000, sensitivity, maxSilenceMs });
       this.nodes = [];
       this.lastLevelAt = 0;
       this.peakLevel = 0;
@@ -100,6 +100,10 @@
 
     setSensitivity(v) {
       this.segmenter.setSensitivity(v);
+    }
+
+    setMaxSilence(ms) {
+      this.segmenter.setMaxSilence(ms);
     }
 
     _teardown() {
