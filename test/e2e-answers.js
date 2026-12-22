@@ -1,5 +1,5 @@
 'use strict';
-// 端到端测试：回答的暂存 / 切换、转写重试、设置实时生效。
+// 端到端测试：回答的暂存 / 切换、转写重试、设置实时生效、会话记录归属、实时转写收尾。
 // 在隐藏的 Electron 窗口里加载真实的 index.html 和 app.js，只替换 window.qc（主进程接口）和音频采集，
 // 不联网、不碰麦克风，也不动真实的设置。
 // 用法：node test/e2e-answers.js        有用例失败时退出码为 1
@@ -31,10 +31,10 @@ function setupPage() {
   const shortcuts = { ask: 'CommandOrControl+Shift+Enter' };
   const settings = {
     deepseekKey: 'test-key', asrProvider: 'deepseek', asrKey: '', captureSystem: true, captureMic: true, micDeviceId: 'default',
-    vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, contentProtection: true,
+    vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k',
     prompterText: '', prompterSpeed: 30, prompterFontSize: 28, onboarded: true, platform: 'darwin', shortcuts, defaultShortcuts: shortcuts,
   };
-  const T = { asks: [], cancels: [], transcribes: [], caps: {}, sendAi: null };
+  const T = { asks: [], cancels: [], transcribes: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], stopped: [] };
   window.T = T;
   const $ = (id) => document.getElementById(id);
 
@@ -42,7 +42,7 @@ function setupPage() {
     getSettings: async () => ({ ...settings }),
     setSettings: async (patch) => ({ ...Object.assign(settings, patch) }),
     getState: async () => ({ clickThrough: false, shortcutErrors: {} }),
-    transcribe: () => new Promise((resolve) => T.transcribes.push({ ok: (text) => resolve({ ok: true, text }), fail: (error) => resolve({ ok: false, error }) })),
+    transcribe: (_wav, provider) => new Promise((resolve) => T.transcribes.push({ provider, ok: (text) => resolve({ ok: true, text }), fail: (error) => resolve({ ok: false, error }) })),
     ask: async (payload) => {
       // 和主进程一样：发起新请求时中断其他进行中的，keepId 除外；已经结束的收到 cancelled 会被页面忽略
       const others = T.asks.filter((x) => x.id !== payload.keepId);
@@ -58,6 +58,16 @@ function setupPage() {
     testDeepseek: async () => ({ ok: true, message: '正常' }),
     testAsr: async () => ({ ok: true, message: '正常' }),
     onAiEvent: (cb) => (T.sendAi = cb),
+    asrStreamStart: async (who) => ({ ok: true, id: T.streams.push(who) }),
+    asrStreamPush: () => {},
+    asrStreamStop: async (id) => void T.stopped.push(id),
+    saveSession: async (record) => void T.saves.push(record),
+    saveSessionSync: () => {},
+    listSessions: async () => [],
+    profile: async () => ({ ...settings }),
+    checkUpdate: async () => null,
+    onAsrEvent: (cb) => (T.sendAsr = cb),
+    onUpdate: () => {},
     onShortcut: () => {},
     onState: () => {},
     onTestAudio: () => {},
@@ -362,6 +372,176 @@ const CASES = {
     await T.wait(600);
     const calls = JSON.stringify(T.caps.them.calls);
     T.check('当前监听立即用上新的停顿和灵敏度', calls.includes('["pause",1200]') && calls.includes('["sensitivity",0.8]'), calls);
+  },
+
+  '记录：清空时还没转写完的话、没生成完的回答': async () => {
+    await T.listen();
+    await T.say('them', '你们的报价是多少？');
+    await T.wait(1200);
+    const answer = T.lastAsk();
+    T.delta(answer, '**报价');
+    const late = T.segment('them');
+    document.getElementById('btnClear').click();
+    late.ok('最好这周给我');
+    T.done(answer);
+    await T.wait(50);
+    const old = T.saves[T.saves.length - 1];
+    T.check('都补进清空前那一场', old.lines.length === 2 && old.lines[1].text === '最好这周给我' && old.answers.length === 1, old);
+    T.check('清空后界面上不再出现', !document.getElementById('transcriptBody').textContent.includes('这周'));
+    await T.say('them', '下一个议题开始了');
+    await T.wait(2300);
+    const next = T.saves[T.saves.length - 1];
+    T.check('之后的话另存一场', next.id !== old.id && next.lines.length === 1, next);
+  },
+
+  '记录：关掉保存期间说的话': async () => {
+    const box = document.getElementById('settingsForm').elements.saveSessions;
+    await T.listen();
+    box.click();
+    await T.wait(600);
+    await T.say('them', '这段内容不要留下来');
+    await T.wait(2300);
+    T.check('关着的时候不保存', T.saves.length === 0, T.saves);
+    box.click();
+    await T.wait(600);
+    await T.say('them', '这段内容可以留下来');
+    await T.wait(2300);
+    T.check('重新打开后只存之后的话', T.saves.length > 0 && !JSON.stringify(T.saves).includes('不要留'), T.saves);
+  },
+
+  '记录：关着保存时清空，再打开保存，回答和转写才回来': async () => {
+    const box = document.getElementById('settingsForm').elements.saveSessions;
+    box.click();
+    await T.listen();
+    await T.say('them', '关着时说的，不要留，可以吗？');
+    await T.wait(1200);
+    const answer = T.lastAsk();
+    T.delta(answer, '**不要留的回答**');
+    const late = T.segment('them');
+    document.getElementById('btnClear').click();
+    await T.wait(100);
+    box.click();
+    await T.wait(500);
+    T.done(answer);
+    late.ok('最后一句也不要留');
+    await T.wait(300);
+    T.check('清空掉的那场不会补存', !JSON.stringify(T.saves).includes('不要留'), T.saves);
+  },
+
+  '记录：删除的确认不带到另一条': async () => {
+    const removed = [];
+    const rec = (id) => ({ id, title: id, startedAt: 1, lines: [], answers: [] });
+    window.qc.listSessions = async () => ['甲', '乙'].map((id) => ({ id, title: id, startedAt: 1, lineCount: 0, answerCount: 0 }));
+    window.qc.getSession = async (id) => rec(id);
+    window.qc.removeSession = async (id) => void removed.push(id);
+    const open = async (id) => {
+      document.querySelector('.tab[data-tab=history]').click();
+      await T.wait(50);
+      document.querySelector(`[data-session="${id}"]`).click();
+      await T.wait(50);
+    };
+    const btn = document.getElementById('btnSessionRemove');
+    await open('甲');
+    btn.click();
+    await open('乙');
+    btn.click();
+    await T.wait(50);
+    T.check('在甲点了删除，到乙要重新确认', removed.length === 0 && btn.textContent.includes('确认'), removed);
+    btn.click();
+    await T.wait(50);
+    T.check('确认后删的是乙', removed.join() === '乙', removed);
+  },
+
+  '跟随：离开提词页或隐藏窗口就停止采集': async () => {
+    const $ = (id) => document.getElementById(id);
+    let shortcut;
+    const caps = [];
+    window.QCAudio.StreamCapture = class extends window.QCAudio.StreamCapture {
+      constructor(opts) {
+        super(opts);
+        caps.push(this);
+      }
+      stop() {
+        this.stopped = true;
+      }
+      tail() {
+        return new Float32Array(16000);
+      }
+    };
+    shortcut = window.__qcShortcut;
+    const start = async () => {
+      document.querySelector('.tab[data-tab=prompter]').click();
+      $('btnPrompterPlay').click();
+      await T.wait(100);
+      return caps[caps.length - 1];
+    };
+    document.querySelector('.tab[data-tab=prompter]').click();
+    $('prompterEdit').value = '各位好，今天介绍一下新用户留存方案，先说现状。\n'.repeat(60);
+    $('prompterEdit').dispatchEvent(new Event('input', { bubbles: true }));
+    $('prompterFollow').click();
+    await T.wait(50);
+    const first = await start();
+    T.check('跟随中在采集', first && !first.stopped, caps.length);
+    document.querySelector('.tab[data-tab=assist]').click();
+    const sent = T.transcribes.length;
+    await T.wait(1800);
+    T.check('切到助手页就停，不再上传，并有提示', first && first.stopped && T.transcribes.length === sent && T.status().includes('跟随'), [T.transcribes.length - sent, T.status()]);
+    const second = await start();
+    shortcut('windowHidden');
+    T.check('隐藏窗口也停', second !== first && second.stopped, caps.length);
+  },
+
+  '提前转写只用于对方': async () => {
+    await T.listen();
+    T.check('对方开着，自己的麦克风关着', T.caps.them.opts.earlyMs > 0 && !T.caps.me.opts.earlyMs, [T.caps.them.opts.earlyMs, T.caps.me.opts.earlyMs]);
+  },
+
+  '记录：说完马上重新打开保存': async () => {
+    const box = document.getElementById('settingsForm').elements.saveSessions;
+    await T.listen();
+    box.click();
+    await T.wait(600);
+    await T.say('them', '这段内容不要留下来');
+    await T.wait(1800); // 自动保存排在 2 秒，正好落在设置还没存完的时候
+    box.click();
+    await T.wait(800);
+    T.check('关着时说的话不会趁机存进去', T.saves.length === 0, T.saves);
+  },
+
+  '监听中切换转写服务': async () => {
+    const select = document.getElementById('settingsForm').elements.asrProvider;
+    const choose = async (v) => {
+      select.value = v;
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await T.wait(600);
+    };
+    await T.listen();
+    await choose('realtime');
+    await T.say('them', '切换之后还能听到吗');
+    T.check('声音仍交给开始监听时选的那家', T.transcribes.at(-1).provider === 'deepseek', T.transcribes.map((t) => t.provider));
+    T.check('这次监听照旧转写，并提示要重新开始', document.getElementById('transcriptBody').textContent.includes('还能听到') && T.status().includes('重新开始监听'), T.status());
+    document.getElementById('btnListen').click();
+    await T.listen();
+    T.check('重新开始后换成实时转写', T.streams.length === 2, T.streams);
+
+    const [id] = T.streams.map((who, i) => (who === 'them' ? i + 1 : 0)).filter(Boolean);
+    T.caps.them.opts.onAudio(new Float32Array(1600));
+    T.sendAsr({ id, who: 'them', type: 'text', text: '最后半', final: false, beginMs: 0, endMs: 500 });
+    document.getElementById('btnListen').click();
+    await T.listen();
+    T.sendAsr({ id, who: 'them', type: 'text', text: '最后半句话说完了', final: true, beginMs: 0, endMs: 900 });
+    T.sendAsr({ id, who: 'them', type: 'closed' });
+    await T.wait(30);
+    T.check('停止后马上重新开始，上一次的最后一句也收得到', T.stopped.includes(id) && document.getElementById('transcriptBody').textContent.includes('最后半句话说完了') && !document.querySelector('.line.pending'));
+  },
+
+  '对方还在说话时截图提问': async () => {
+    await T.listen();
+    T.segment('them');
+    document.getElementById('btnShot').click();
+    await T.wait(50);
+    T.check('不等转写，马上截图', T.asks.length === 1 && T.lastAsk().shot === true, T.asks);
   },
 };
 

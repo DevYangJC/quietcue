@@ -14,6 +14,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="assist" role="tab">助手</button>
       <button class="tab" data-tab="prompter" role="tab">提词</button>
+      <button class="tab" data-tab="history" role="tab">记录</button>
       <button class="tab" data-tab="settings" role="tab">设置</button>
     </nav>
     <div class="win-actions">
@@ -61,7 +62,8 @@
           <span class="meter-label them">对方</span><span class="meter"><i id="meterThem"></i></span>
           <span class="meter-label me">我</span><span class="meter"><i id="meterMe"></i></span>
         </div>
-        <button class="link" id="btnClear">清空</button>
+        <select class="quick" id="profileQuick" title="切换背景资料" hidden></select>
+        <button class="link" id="btnClear" title="清空并开始新的一场，已有内容留在记录里">清空</button>
       </div>
       <div class="transcript-body" id="transcriptBody">
         <div class="empty-hint small" id="transcriptEmpty">实时转写会显示在这里</div>
@@ -70,6 +72,7 @@
 
     <section class="composer">
       <input id="askInput" type="text" placeholder="输入问题，回车问 AI…" autocomplete="off" />
+      <button class="btn small" id="btnShot">截图提问</button>
     </section>
 
     <!-- 首次使用引导：显示时盖住助手页的其他内容 -->
@@ -128,8 +131,9 @@
         <div class="ob-step" data-step="4" hidden>
           <h2>使用须知</h2>
           <ul>
-            <li>监听时，说话的声音片段会上传到<span id="obAsrName"></span>转成文字，静音不上传。</li>
-            <li>转写出来的文字和你填的背景资料会发给 DeepSeek，用来生成回答。</li>
+            <li>监听时，说话的声音片段会上传到<span id="obAsrName"></span>转成文字，<span id="obSilence">静音不上传</span>。提词用"跟随"时，麦克风的声音也会上传。</li>
+            <li>转写出来的文字和你填的背景资料会发给 DeepSeek，用来生成回答。用"截图提问"时，当前屏幕的截图也会发过去。</li>
+            <li>对话和回答会存在这台电脑上，可以在"记录"里删除，或在设置里关掉。</li>
             <li>录制前要告知对方并征得同意，遵守当地法律。</li>
             <li>遵守公司、学校、考试和面试的规定；不允许使用辅助工具的场合不要用。</li>
           </ul>
@@ -148,7 +152,8 @@
     <div class="prompter-toolbar">
       <button class="btn small" id="btnPrompterEdit">编辑</button>
       <button class="btn small primary" id="btnPrompterPlay">开始滚动</button>
-      <label class="range">速度<input type="range" id="prompterSpeed" min="5" max="120" step="1" /></label>
+      <label class="switch" title="用麦克风听你念到哪里，自动滚到对应位置。跟随时会持续上传麦克风的声音用于转写"><input type="checkbox" id="prompterFollow" /><span class="track"></span><span>跟随</span></label>
+      <label class="range" id="prompterSpeedBox">速度<input type="range" id="prompterSpeed" min="5" max="120" step="1" /></label>
       <label class="range">字号<input type="range" id="prompterFont" min="16" max="56" step="1" /></label>
       <button class="mini" id="btnPrompterTop" title="回到开头">⤒</button>
     </div>
@@ -156,6 +161,23 @@
       <div class="guide"></div>
       <div class="prompter-view" id="prompterView"></div>
       <textarea class="prompter-edit" id="prompterEdit" placeholder="把讲稿或要点粘贴到这里…" hidden></textarea>
+    </div>
+  </main>
+
+  <!-- 记录 -->
+  <main class="panel" id="panel-history">
+    <div class="history-list" id="historyList"></div>
+    <div class="history-detail" id="historyDetail" hidden>
+      <div class="history-head">
+        <button class="mini" id="btnHistoryBack">‹ 返回</button>
+        <input id="sessionTitle" type="text" maxlength="80" autocomplete="off" title="改标题" />
+      </div>
+      <div class="history-actions">
+        <button class="btn small" id="btnSummarize">生成总结</button>
+        <button class="btn small" id="btnExport" title="弹出的保存窗口不防录屏">导出</button>
+        <button class="btn small danger" id="btnSessionRemove">删除</button>
+      </div>
+      <div class="history-body" id="sessionBody"></div>
     </div>
   </main>
 
@@ -200,6 +222,7 @@
           <select name="asrProvider">
             <option value="deepseek">DeepSeek 语音识别（用上面同一个 Key）</option>
             <option value="openai">OpenAI 兼容接口（硅基流动 / OpenAI / Groq 等）</option>
+            <option value="realtime">阿里云百炼实时转写（边说边出字，另需 Key）</option>
           </select>
         </label>
         <div id="asrOpenaiFields">
@@ -215,6 +238,18 @@
             <label class="field"><span>模型</span><input name="asrModel" spellcheck="false" placeholder="FunAudioLLM/SenseVoiceSmall" /></label>
             <label class="field"><span>语言（可空）</span><input name="asrLanguage" spellcheck="false" placeholder="zh" /></label>
           </div>
+        </div>
+        <div id="asrRealtimeFields">
+          <label class="field"><span>接口地址</span><input name="rtUrl" spellcheck="false" placeholder="wss://业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference" /></label>
+          <label class="field">
+            <span>API Key</span>
+            <div class="secret">
+              <input type="password" name="rtKey" spellcheck="false" />
+              <button type="button" class="mini reveal" data-for="rtKey">显示</button>
+            </div>
+          </label>
+          <label class="field"><span>模型</span><input name="rtModel" spellcheck="false" placeholder="paraformer-realtime-v2" /></label>
+          <p class="hint">监听期间声音会持续上传，包括静音，费用按阿里云的标准算。修改后重新开始监听生效。</p>
         </div>
         <div class="test-row">
           <button type="button" class="btn small" id="btnTestAsr">测试转写接口</button>
@@ -252,6 +287,16 @@
       <fieldset>
         <legend>回答</legend>
         <label class="check"><input type="checkbox" name="autoAnswer" /><span>对方提问后自动生成回答</span></label>
+        <div class="field">
+          <span>背景资料方案</span>
+          <div class="secret">
+            <select id="profileSelect"></select>
+            <button type="button" class="mini" id="btnProfileAdd">新建</button>
+            <button type="button" class="mini" id="btnProfileRemove">删除</button>
+          </div>
+        </div>
+        <label class="field"><span>方案名称</span><input id="profileName" type="text" maxlength="30" autocomplete="off" /></label>
+        <p class="hint">不同公司、不同会议各用一套，资料和额外要求分开保存。助手页也能切换。</p>
         <div class="field" id="contextField">
           <div class="field-head">
             <label for="contextInput">背景资料（简历、项目资料、讲稿要点…）</label>
@@ -268,11 +313,12 @@
           <span>额外要求</span>
           <textarea name="customPrompt" rows="2" placeholder="例如：回答控制在三句话以内；语气正式一点"></textarea>
         </label>
+        <label class="check"><input type="checkbox" name="saveSessions" /><span>保存对话记录（只存在这台电脑上）</span></label>
       </fieldset>
 
       <fieldset>
         <legend>窗口</legend>
-        <label class="check"><input type="checkbox" name="contentProtection" /><span>防录屏（共享屏幕、截图时看不到本窗口）</span></label>
+        <label class="check"><input type="checkbox" name="contentProtection" /><span>防录屏（尽量不出现在共享屏幕和截图里）</span></label>
         <p class="hint" id="protectHint"></p>
         <label class="check mac-only"><input type="checkbox" name="hideDockIcon" /><span>隐藏程序坞图标（关闭后不能盖在全屏应用上）</span></label>
         <label class="field">
@@ -291,6 +337,16 @@
         <p class="hint">格式如 CommandOrControl+Shift+Enter。留空表示不用。</p>
       </fieldset>
 
+      <fieldset>
+        <legend>更新</legend>
+        <div class="test-row">
+          <span class="test-result" id="updateText"></span>
+          <button type="button" class="btn small" id="btnUpdate" hidden></button>
+          <button type="button" class="btn small" id="btnCheckUpdate">检查更新</button>
+        </div>
+        <label class="check"><input type="checkbox" name="checkUpdates" /><span>启动时检查新版本（只访问 GitHub）</span></label>
+      </fieldset>
+
       <div class="settings-foot">
         <button type="button" class="link" id="btnReplayGuide">重新查看引导</button>
         <span class="saved" id="savedTip">已自动保存</span>
@@ -304,6 +360,7 @@
   <script src="../lib/segmenter.js"></script>
   <script src="../lib/wav.js"></script>
   <script src="../lib/text.js"></script>
+  <script src="../lib/follow.js"></script>
   <script src="answer-policy.js"></script>
   <script src="audio.js"></script>
   <script src="app.js"></script>

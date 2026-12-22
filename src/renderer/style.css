@@ -269,9 +269,10 @@ kbd {
 .line .retry:hover { color: #ff9a9a; }
 .line.question .txt { text-decoration: underline; text-decoration-color: rgba(242, 179, 91, .45); text-underline-offset: 3px; }
 
-.composer { flex: none; padding: 8px 12px; border-top: 1px solid var(--line); }
+.composer { flex: none; display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); }
 .composer input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   border: 1px solid var(--line);
   background: var(--bg-2);
   border-radius: 7px;
@@ -305,7 +306,7 @@ kbd {
   flex-wrap: wrap;
 }
 .range { display: inline-flex; align-items: center; gap: 4px; color: var(--text-2); font-size: 12px; }
-.range input { width: 64px; }
+.range input { width: 48px; }
 .prompter-stage { position: relative; flex: 1; overflow: hidden; }
 .guide {
   position: absolute; left: 0; right: 0; top: var(--guide-top, 33%); /* 由 JS 按舞台高度计算 */
@@ -369,7 +370,8 @@ legend { font-weight: 600; color: var(--text); padding: 14px 0 0; font-size: 13p
 .field textarea.drop { border-color: var(--accent); background: #1e2533; }
 .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent-2); }
 .secret { display: flex; gap: 6px; }
-.secret input { flex: 1; }
+.secret input, .secret select { flex: 1; min-width: 0; }
+.secret .mini { flex: none; white-space: nowrap; }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: end; }
 .check { display: flex; align-items: center; gap: 8px; margin: 6px 0; color: var(--text); cursor: pointer; }
 .check.inline { margin: 8px 0 12px; font-size: 12px; color: var(--text-2); }
@@ -397,6 +399,31 @@ summary { cursor: pointer; color: var(--text-3); }
 .saved.show { opacity: 1; }
 body:not(.mac) .mac-only { display: none; }
 body:not(.win) .win-only { display: none; }
+
+/* ---------- 记录 ---------- */
+.quick { max-width: 110px; margin-left: auto; margin-right: 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg-2); color: var(--text-2); font-size: 11px; }
+.history-list { flex: 1; overflow-y: auto; padding: 8px 12px; }
+.session { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 8px 10px; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg-2); text-align: left; cursor: pointer; }
+.session:hover { border-color: #414857; }
+.session b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session span { color: var(--text-3); font-size: 11.5px; }
+.history-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.history-head, .history-actions { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 12px 0; }
+.history-head .mini { flex: none; }
+.history-head input { flex: 1; min-width: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; padding: 3px 6px; font-weight: 600; outline: none; }
+.history-head input:hover, .history-head input:focus { border-color: var(--line); background: var(--bg-2); }
+.history-actions { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.history-actions .danger { margin-left: auto; }
+.history-body { flex: 1; overflow-y: auto; padding: 8px 14px 16px; line-height: 1.6; user-select: text; }
+.history-body h3 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.history-body p { margin: 0 0 .5em; }
+.history-body ul { margin: 0 0 .6em; padding-left: 1.2em; }
+.history-body .summary { padding: 10px 12px; border-radius: 7px; background: var(--bg-2); }
+.history-body .thinking { color: var(--text-3); }
+.history-body .past { padding: 6px 0; border-top: 1px solid var(--line); }
+.history-body .past .q { color: var(--them); font-size: 12px; }
+.history-body .core { font-weight: 600; }
+::highlight(qc-read) { color: #6f7684; }
 
 /* ---------- 首次使用引导 ---------- */
 .panel.onboarding > :not(.onboard) { display: none; }

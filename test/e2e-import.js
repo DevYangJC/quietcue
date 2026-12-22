@@ -162,7 +162,7 @@ async function main() {
 
     await sleep(900);
     const saved = JSON.parse(fs.readFileSync(path.join(userData, 'settings.json'), 'utf8'));
-    check('资料已保存到设置文件', saved.context === r.value, String(saved.context).slice(0, 80));
+    check('资料已保存到设置文件', saved.profiles[0].context === r.value, String(saved.profiles[0].context).slice(0, 80));
 
     await page.evaluate(`document.getElementById('contextField').scrollIntoView({ block: 'center' }), true`);
     await sleep(300);

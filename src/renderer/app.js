@@ -3,6 +3,7 @@
 
   const { encodeWav } = window.QCWav;
   const { cleanTranscript, isNoise, isQuestion, isEcho } = window.QCText;
+  const { ScriptFollower } = window.QCFollow;
   const { SpeechTracker, shouldHold, switchDelayMs, appendAnswer } = window.QCAnswerPolicy;
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
@@ -30,8 +31,12 @@
     prompterPlaying: false,
     prompterEditing: false,
     shortcutErrors: {},
+    session: null, // 当前这场的记录，见 newSession
   };
   let lineSeq = 0;
+  const EARLY_MS = 300; // 对方一停顿就先转写，等确认说完时结果多半已经回来了
+  const early = {}; // who → { token, result }
+  const live = {}; // 实时转写：who → { id, startedAt, line, retries }
 
   const SHORTCUT_LABELS = {
     toggleWindow: '显示 / 隐藏窗口',
@@ -41,6 +46,7 @@
     scrollUp: '向上滚动',
     scrollDown: '向下滚动',
     prompterPlay: '提词滚动 开 / 停',
+    shot: '截图提问',
   };
 
   // -------------------------------------------------------------------------
@@ -131,12 +137,14 @@
     const kbd = $('kbdAsk'); // 出现第一条回答后，这段提示就不在页面里了
     if (kbd) kbd.textContent = formatAccel(S.shortcuts && S.shortcuts.ask);
     $('btnAsk').title = `生成回答（${formatAccel(S.shortcuts && S.shortcuts.ask)}）`;
+    $('btnShot').title = `截下当前屏幕一起问 AI（${formatAccel(S.shortcuts && S.shortcuts.shot)}）`;
     $('btnListen').title = `开始 / 停止监听（${formatAccel(S.shortcuts && S.shortcuts.listen)}）`;
     $('btnHide').title = `隐藏窗口（${formatAccel(S.shortcuts && S.shortcuts.toggleWindow)} 再次显示）`;
     $('autoAnswer').checked = !!S.autoAnswer;
   }
 
   function showTab(tab) {
+    if (tab !== 'prompter') leaveFollow();
     state.activeTab = tab;
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tab}`));
@@ -145,6 +153,7 @@
       refreshMics();
     }
     if (tab === 'prompter') layoutPrompter();
+    if (tab === 'history') showHistoryList();
     if (tab === 'assist') restoreAnswerScroll(); // 不在助手页时切换过回答，滚动位置要补上
     else stopSoundCheck();
   }
@@ -189,6 +198,9 @@
       stream,
       sensitivity: S.vadSensitivity,
       maxSilenceMs: S.pauseMs,
+      earlyMs: who === 'them' && !listeningRealtime() ? EARLY_MS : 0, // 只为了更快回答对方，自己的话不用提前传
+      onEarly,
+      onAudio: (samples) => pushLive(who, samples),
       onSegment,
       onLevel,
       onEnded: (w) => {
@@ -207,6 +219,7 @@
     }
     if (state.captures[who]) state.captures[who].stop();
     state.captures[who] = cap;
+    if (listeningRealtime()) openLive(who);
     return true;
   }
 
@@ -216,6 +229,8 @@
     const out = [];
     if (!has('deepseekKey')) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
     if (S.asrProvider === 'openai' && !has('asrKey')) out.push({ name: 'asrKey', label: '转写服务 API Key' });
+    if (isRealtime() && !has('rtUrl')) out.push({ name: 'rtUrl', label: '实时转写接口地址' });
+    if (isRealtime() && !has('rtKey')) out.push({ name: 'rtKey', label: '实时转写 API Key' });
     return out;
   }
 
@@ -229,12 +244,21 @@
     showStatus(keyNotice, 'error');
   }
 
+  // 监听中改这些不会马上生效，要重新开始监听
+  function listenSettings() {
+    const { captureMic, captureSystem, micDeviceId, asrProvider } = S;
+    return { captureMic, captureSystem, micDeviceId, asrProvider };
+  }
+
+  const listeningRealtime = () => state.listenSources.asrProvider === 'realtime';
+
   async function startListening() {
     if (state.listening || state.starting) return;
     if (blockedByOnboard()) return;
     const missing = missingKeys();
     if (missing.length) return askForKeys(missing);
     closeOnboard();
+    if (idleTooLong()) endSession();
     if (!S.captureSystem && !S.captureMic) {
       showStatus('设置里两种声音来源都关掉了', 'error');
       return;
@@ -243,7 +267,7 @@
     const stale = () => gen !== state.listenGen;
     state.starting = true;
     state.listening = true;
-    state.listenSources = { captureMic: S.captureMic, captureSystem: S.captureSystem, micDeviceId: S.micDeviceId };
+    state.listenSources = listenSettings();
     updateListenUI();
     const errors = [];
     const notes = [];
@@ -303,6 +327,7 @@
     state.starting = false;
     for (const cap of Object.values(state.captures)) cap.stop();
     state.captures = {};
+    for (const who of Object.keys(live)) closeLive(who);
     state.listening = false;
     clearTimeout(state.autoTimer);
     updateListenUI();
@@ -330,7 +355,27 @@
   // 转写
   // -------------------------------------------------------------------------
 
+  function isRealtime() {
+    return S.asrProvider === 'realtime';
+  }
+
+  // provider：用哪家转写。监听和跟随途中改设置，要到重新开始才换
+  const callTranscribe = (wav, provider) =>
+    window.qc.transcribe(wav, provider).catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+
+  function toWav(samples, sampleRate) {
+    return new Uint8Array(encodeWav(samples, sampleRate));
+  }
+
+  // 停顿刚开始：先把这句送去转写。对方接着说的话，编号对不上，这个结果就不用了
+  function onEarly(who, snap) {
+    early[who] = { token: snap.token, result: callTranscribe(toWav(snap.samples, snap.sampleRate), state.listenSources.asrProvider) };
+  }
+
   function onSegment(who, seg) {
+    if (listeningRealtime()) return; // 由实时转写断句
+    const ahead = early[who];
+    delete early[who];
     const line = {
       id: ++lineSeq,
       who,
@@ -340,11 +385,19 @@
       pending: true,
       failed: false,
       question: false,
-      wav: new Uint8Array(encodeWav(seg.samples, seg.sampleRate)), // 转写成功后释放，失败时留着重试
+      provider: state.listenSources.asrProvider,
+      wav: toWav(seg.samples, seg.sampleRate), // 转写成功后释放，失败时留着重试
     };
+    addLine(line);
+    transcribeLine(line, ahead && seg.earlyToken && ahead.token === seg.earlyToken ? { result: ahead.result } : {});
+  }
+
+  function addLine(line) {
+    line.session = state.session;
+    line.session.lines.push(line);
     state.lines.push(line);
-    if (state.lines.length > 400) state.lines.splice(0, state.lines.length - 400);
-    transcribeLine(line);
+    // 界面只留最近 400 行，移走的仍在会话记录里；失败的不能再重试了，音频一起放掉
+    if (state.lines.length > 400) for (const l of state.lines.splice(0, state.lines.length - 400)) l.wav = null;
   }
 
   const RETRY_FRESH_MS = 60000; // 重试成功的提问，说完不到这么久才自动回答
@@ -352,14 +405,22 @@
 
   let asrError = ''; // 最近一次转写失败的提示
 
-  async function transcribeLine(line, retrying = false) {
+  // result：停顿时已经提前发出的转写请求；retrying：用户点了重试
+  async function transcribeLine(line, { result = null, retrying = false } = {}) {
     line.pending = true;
     line.failed = false;
     line.createdAt = Date.now();
     renderTranscript();
-    const res = await window.qc.transcribe(line.wav).catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+    // 重试是用户改好设置后点的，用现在选的；实时转写不能补转整句，仍用原来的
+    const provider = retrying && !isRealtime() ? S.asrProvider : line.provider;
+    const res = await (result || callTranscribe(line.wav, provider));
     if (res && res.ok) hideStatusIf(asrError); // 转写恢复了
-    if (!state.lines.includes(line)) return; // 等待期间被清空了
+    if (!state.lines.includes(line)) {
+      // 等待期间被清空了：界面上不再出现，但仍补进它那一场的记录
+      line.wav = null;
+      if (res && res.ok) settleCleared(line, res.text);
+      return;
+    }
     if (!res || !res.ok) {
       line.pending = false;
       line.failed = true;
@@ -372,7 +433,21 @@
       return;
     }
     line.wav = null;
-    line.text = cleanTranscript(res.text);
+    settleLine(line, res.text, retrying);
+  }
+
+  function settleCleared(line, text) {
+    line.text = cleanTranscript(text);
+    const { session } = line;
+    const echo = line.who === 'me' && session.lines.some((l) => l.who === 'them' && isReady(l) && isEcho(line, l));
+    if (isNoise(line.text) || echo) return;
+    line.pending = false;
+    saveSession(session);
+  }
+
+  // 一句话的文字确定了：过滤、去回声、判断是不是提问
+  function settleLine(line, text, retrying = false) {
+    line.text = cleanTranscript(text);
     if (isNoise(line.text) || (line.who === 'me' && isEchoOfThem(line))) return removeLine(line);
     line.pending = false;
     line.resolvedAt = Date.now();
@@ -381,16 +456,105 @@
       dropEchoesOf(line);
     }
     renderTranscript();
+    queueSaveSession();
     // 补转写旧的一句时，不要拿它换掉用户正在看的回答
     const stale = retrying && (!state.listening || Date.now() - line.ts - line.durationMs > RETRY_FRESH_MS);
     if (line.question && S.autoAnswer && !stale) scheduleAuto();
+  }
+
+  // -------------------------------------------------------------------------
+  // 实时转写（边说边出字）
+  // -------------------------------------------------------------------------
+
+  const LIVE_RETRIES = 5;
+
+  async function openLive(who, retries = 0) {
+    const ch = { id: null, startedAt: 0, line: null, retries, closed: false, error: '' };
+    live[who] = ch;
+    const res = await window.qc.asrStreamStart(who);
+    if (live[who] !== ch) {
+      if (res.ok) window.qc.asrStreamStop(res.id);
+      return;
+    }
+    if (res.ok) ch.id = res.id;
+    else {
+      delete live[who];
+      showStatus(res.error, 'error');
+    }
+  }
+
+  function pushLive(who, samples) {
+    const ch = live[who];
+    if (!ch || !ch.id) return;
+    if (!ch.startedAt) ch.startedAt = Date.now() - (samples.length / 16000) * 1000;
+    window.qc.asrStreamPush(ch.id, samples);
+  }
+
+  const closing = new Map(); // 正在收尾的通道，按编号存：这时可能已经重新开始监听了
+
+  // 停止采集后最后一句还会回来，所以先留着通道，等 closed 再收尾
+  function closeLive(who) {
+    const ch = live[who];
+    if (!ch) return;
+    delete live[who];
+    if (!ch.id) return; // 还没连上，openLive 发现换了通道会自己关掉
+    ch.closed = true;
+    closing.set(ch.id, ch);
+    window.qc.asrStreamStop(ch.id);
+  }
+
+  function onAsrEvent(ev) {
+    if (ev.who === 'follow') return onFollowEvent(ev);
+    const ch = closing.get(ev.id) || live[ev.who];
+    if (!ch || ch.id !== ev.id) return;
+    if (ev.type === 'text') onLiveText(ev.who, ch, ev);
+    else if (ev.type === 'error') ch.error = ev.message;
+    else if (ev.type === 'closed') {
+      if (ch.line) finishLiveLine(ch, ch.line.partial, Date.now());
+      closing.delete(ev.id);
+      if (live[ev.who] === ch) delete live[ev.who];
+      if (ch.closed || !state.captures[ev.who]) return;
+      if (ch.retries >= LIVE_RETRIES) {
+        showStatus(`${ch.error || '实时转写断开了'}。已停止重试，请停止后重新开始监听`, 'error');
+        return;
+      }
+      showStatus(`${ch.error || '实时转写断开了'}，正在重连…`, 'error');
+      const gen = state.listenGen;
+      setTimeout(() => {
+        if (gen === state.listenGen && state.captures[ev.who] && !live[ev.who]) openLive(ev.who, ch.retries + 1);
+      }, 1000 * (ch.retries + 1));
+    }
+  }
+
+  function onLiveText(who, ch, ev) {
+    if (ch.retries) {
+      ch.retries = 0;
+      hideStatus();
+    }
+    if (!ch.line) {
+      if (!ev.text.trim()) return;
+      ch.line = { id: ++lineSeq, who, ts: ch.startedAt + ev.beginMs, durationMs: 0, text: '', partial: '', pending: true, failed: false, question: false, wav: null };
+      addLine(ch.line);
+    }
+    ch.line.partial = ev.text;
+    ch.line.createdAt = Date.now(); // 还在出字，不算"转写太久没回来"
+    if (ev.final) finishLiveLine(ch, ev.text, ch.startedAt + ev.endMs);
+    else renderTranscript();
+  }
+
+  function finishLiveLine(ch, text, endAt) {
+    const { line } = ch;
+    ch.line = null;
+    line.durationMs = Math.max(0, endAt - line.ts);
+    if (!state.lines.includes(line)) return settleCleared(line, text); // 中途被清空了
+    settleLine(line, text);
   }
 
   function retryLine(id) {
     const line = state.lines.find((l) => l.id === id);
     if (!line || !line.failed || !line.wav) return;
     hideStatusIf(line.error);
-    transcribeLine(line, true);
+    transcribeLine(line, { retrying: true });
   }
 
   // 有转写结果的行；识别中和失败的不参与回声判断，也不发给 AI
@@ -399,8 +563,8 @@
   }
 
   function removeLine(line) {
-    const i = state.lines.indexOf(line);
-    if (i >= 0) state.lines.splice(i, 1);
+    state.lines = state.lines.filter((l) => l !== line);
+    line.session.lines = line.session.lines.filter((l) => l !== line);
     renderTranscript();
   }
 
@@ -410,11 +574,13 @@
   }
 
   function dropEchoesOf(themLine) {
-    state.lines = state.lines.filter((l) => !(l.who === 'me' && isReady(l) && isEcho(l, themLine)));
+    const keep = (l) => !(l.who === 'me' && isReady(l) && isEcho(l, themLine));
+    state.lines = state.lines.filter(keep);
+    themLine.session.lines = themLine.session.lines.filter(keep);
   }
 
   function lineText(l) {
-    if (l.pending) return '识别中…';
+    if (l.pending) return l.partial ? esc(l.partial) : '识别中…';
     if (!l.failed) return esc(l.text);
     if (!l.wav) return '转写失败（音频已清理）';
     return `<button class="retry" data-retry="${l.id}" title="${esc(l.error)}">转写失败，点击重试</button>`;
@@ -449,13 +615,14 @@
       if (btn) retryLine(Number(btn.dataset.retry));
     });
     $('btnClear').addEventListener('click', () => {
+      endSession();
       state.lines = [];
       state.lastAutoLineId = null;
       renderTranscript();
     });
   }
 
-  const AUTO_DELAY_MS = 1000; // 对方问完后等一下，确认没有接着说
+  const AUTO_DELAY_MS = 400; // 对方问完后等一下，确认没有接着说
   const AUTO_MAX_WAIT_MS = 4000; // 对方声道一直有声音（背景音乐等）时，最多等这么久就直接生成
   const PENDING_STALE_MS = 8000; // 转写超过这么久还没回来就不再等它
 
@@ -525,14 +692,14 @@
     return { hold, kept };
   }
 
-  async function ask({ trigger = 'manual', extra = '' } = {}) {
+  async function ask({ trigger = 'manual', extra = '', shot = false } = {}) {
     // 手动生成针对的就是对方最近的话，不用再自动回答一次；输入框问的是另一件事，对方的提问照常自动回答
     if (trigger === 'manual') {
       clearTimeout(state.autoTimer);
       state.lastManualAt = Date.now();
     }
     const hasContent = state.lines.some((l) => isReady(l) || l.pending);
-    if (!hasContent && !extra) {
+    if (!hasContent && !extra && !shot) {
       showStatus('还没有对话内容：先开始监听，或在下方输入问题', 'info');
       return;
     }
@@ -540,6 +707,8 @@
     for (const a of state.answers) if (isActive(a) && !kept.includes(a)) cancelAnswer(a);
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const answer = { id, text: '', status: 'waiting', ts: Date.now(), trigger, question: extra, scrollTop: 0 };
+    answer.session = state.session;
+    answer.session.answers.push(answer);
     Object.assign(state, appendAnswer(state.answers, state.answerIdx, answer, hold));
     if (hold) {
       state.heldNew = true;
@@ -558,19 +727,22 @@
       .filter(isReady)
       .slice(-80)
       .map(({ who, ts, text }) => ({ who, ts, text }));
-    if (!transcript.length && !extra) {
+    if (!transcript.length && !extra && !shot) {
       answer.status = 'error';
       answer.error = '还没有转写出内容';
       refreshAnswer(answer);
       return;
     }
-    if (!extra) {
+    if (shot && !extra) {
+      answer.question = '截图';
+      refreshAnswer(answer);
+    } else if (!extra) {
       const lastThem = [...transcript].reverse().find((l) => l.who === 'them');
       answer.question = (lastThem && lastThem.text) || '';
       refreshAnswer(answer);
     }
     answer.sent = true;
-    await window.qc.ask({ id, transcript, extra, keepId: kept.length ? kept[0].id : undefined });
+    await window.qc.ask({ id, transcript, extra, shot, keepId: kept.length ? kept[0].id : undefined });
   }
 
   function cancelAnswer(a) {
@@ -653,7 +825,11 @@
       default:
         return;
     }
-    if (!isActive(a)) a.endedAt = Date.now();
+    if (!isActive(a)) {
+      a.endedAt = Date.now();
+      if (a.session === state.session) queueSaveSession();
+      else saveSession(a.session); // 生成期间已经清空或换了一场
+    }
     if (state.answers[state.answerIdx] === a) queueRenderAnswer();
     else renderAnswerNav();
     trySwitchToNew();
@@ -665,10 +841,11 @@
       .replace(/`([^`]+)`/g, '<code>$1</code>');
   }
 
-  function renderMarkdownLite(text) {
+  // plain：普通文章（会后总结），第一句不突出显示
+  function renderMarkdownLite(text, plain = false) {
     let html = '';
     let inList = false;
-    let first = true;
+    let first = !plain;
     for (const raw of String(text).split('\n')) {
       const line = raw.trim();
       if (!line) {
@@ -752,7 +929,7 @@
     if (a.status === 'done' && a.truncated) html += '<p class="thinking">（回答太长被截断了）</p>';
     if (a.status === 'error') html += `<p class="error">出错了：${esc(a.error)}</p>`;
     body.innerHTML = html;
-    const label = { auto: '自动', manual: '手动', typed: '提问' }[a.trigger] || '';
+    const label = { auto: '自动', manual: '手动', typed: '提问', shot: '截图' }[a.trigger] || '';
     const q = a.question ? `「${a.question.slice(0, 26)}${a.question.length > 26 ? '…' : ''}」` : '';
     $('answerMeta').textContent = `${label} · ${clock(a.ts)} ${q}`;
     // 生成过程中不自动滚动，第一句一直在眼前；换了一条才定位：新的从顶部开始，看过的回到原来的位置
@@ -784,6 +961,7 @@
   function setupAssist() {
     $('btnListen').addEventListener('click', toggleListening);
     $('btnAsk').addEventListener('click', () => ask({ trigger: 'manual' }));
+    $('btnShot').addEventListener('click', askShot);
     $('autoAnswer').addEventListener('change', async (e) => {
       S = { ...(await window.qc.setSettings({ autoAnswer: e.target.checked })), ...pendingPatch };
       syncFormValue('autoAnswer');
@@ -825,6 +1003,15 @@
     setupDragDrop();
   }
 
+  // 截下鼠标所在的屏幕一起问；输入框里有字就当作问题
+  function askShot() {
+    if (blockedByOnboard()) return;
+    const input = $('askInput');
+    const extra = input.value.trim();
+    input.value = '';
+    ask({ trigger: 'shot', extra, shot: true }); // 不等转写，马上截
+  }
+
   // 拖文件进窗口：在设置页拖进来的算背景资料，其他页面拖进来的第一个文件当提词稿；
   // 其他拖放（非文件）一律拦下，避免页面被导航走
   function setupDragDrop() {
@@ -847,10 +1034,13 @@
         if (state.activeTab === 'settings') {
           $('contextField').scrollIntoView({ block: 'nearest' });
           setImportResult('正在读取…');
+          setProfileBusy(true);
           try {
             reportImport(await extractDropped(list));
           } catch (err) {
             setImportResult([{ text: `导入失败：${(err && err.message) || err}`, kind: 'err' }]);
+          } finally {
+            setProfileBusy(false);
           }
           return;
         }
@@ -987,6 +1177,7 @@
   async function importContextFiles() {
     const btn = $('btnImportContext');
     btn.disabled = true;
+    setProfileBusy(true); // 读文件期间切换的话会导进另一套
     try {
       const res = await window.qc.pickFiles();
       if (!res || !res.canceled) reportImport(res);
@@ -994,6 +1185,7 @@
       setImportResult([{ text: `导入失败：${(err && err.message) || err}`, kind: 'err' }]);
     } finally {
       btn.disabled = false;
+      setProfileBusy(false);
     }
   }
 
@@ -1021,6 +1213,8 @@
   function renderPrompter() {
     const view = $('prompterView');
     const text = $('prompterEdit').value;
+    follow.follower = null; // 讲稿变了，下次跟随时重新对位置
+    markRead(0);
     if (text.trim()) view.textContent = text;
     else view.innerHTML = '<span class="placeholder">点"编辑"粘贴讲稿，然后点"开始滚动"。也可以用滚轮手动翻。</span>';
   }
@@ -1041,8 +1235,11 @@
 
   function setPrompterPlaying(on) {
     if (on && state.prompterEditing) setPrompterEditing(false);
+    if (on && S.prompterFollow && !canFollow()) return;
     state.prompterPlaying = on;
-    $('btnPrompterPlay').textContent = on ? '暂停' : '开始滚动';
+    renderPlayButton();
+    if (on && S.prompterFollow) startFollow();
+    else stopFollow();
     if (on) {
       prompterPos = $('prompterView').scrollTop;
       prompterLast = performance.now();
@@ -1055,6 +1252,11 @@
     const view = $('prompterView');
     const dt = Math.min(0.1, (t - prompterLast) / 1000);
     prompterLast = t;
+    if (S.prompterFollow) {
+      followStep(view, dt);
+      requestAnimationFrame(prompterStep);
+      return;
+    }
     if (Math.abs(view.scrollTop - Math.round(prompterPos)) > 3) prompterPos = view.scrollTop; // 用户手动滚过
     const speed = (Number(S.prompterSpeed) || 30) * ((Number(S.prompterFontSize) || 28) / 28);
     prompterPos += speed * dt;
@@ -1064,6 +1266,195 @@
       return;
     }
     requestAnimationFrame(prompterStep);
+  }
+
+  function renderPlayButton() {
+    $('btnPrompterPlay').textContent = state.prompterPlaying ? '暂停' : S.prompterFollow ? '开始跟随' : '开始滚动';
+    $('prompterSpeedBox').hidden = !!S.prompterFollow;
+    $('prompterFollow').checked = !!S.prompterFollow;
+  }
+
+  // -------------------------------------------------------------------------
+  // 语音跟随：隔一会儿把最近几秒的麦克风声音转成文字，对到讲稿里的位置再滚过去
+  // -------------------------------------------------------------------------
+
+  const FOLLOW_EVERY_MS = 1500;
+  const FOLLOW_TAIL_MS = 4000;
+  const follow = { gen: 0, provider: '', follower: null, cap: null, streamId: null, timer: null, busy: false, next: null, target: null, holdUntil: 0 };
+
+  function canFollow() {
+    if (blockedByOnboard()) return false;
+    const missing = missingKeys();
+    if (missing.length) {
+      askForKeys(missing);
+      return false;
+    }
+    if (!$('prompterEdit').value.trim()) {
+      showStatus('还没有讲稿：先点"编辑"粘贴讲稿', 'info');
+      return false;
+    }
+    return true;
+  }
+
+  async function startFollow() {
+    const gen = ++follow.gen;
+    follow.provider = S.asrProvider;
+    const stale = () => gen !== follow.gen;
+    if (!follow.follower) follow.follower = new ScriptFollower($('prompterEdit').value);
+    seekFollow();
+    try {
+      if (isMac() && !(await window.qc.askMic())) throw Object.assign(new Error('denied'), { name: 'NotAllowedError' });
+      if (stale()) return;
+      const { stream } = await window.QCAudio.openMic(S.micDeviceId);
+      if (stale()) return window.QCAudio.stopTracks(stream);
+      const cap = new window.QCAudio.StreamCapture({
+        who: 'follow',
+        stream,
+        sensitivity: S.vadSensitivity,
+        maxSilenceMs: S.pauseMs,
+        onAudio: (samples) => follow.streamId && window.qc.asrStreamPush(follow.streamId, samples),
+        onSegment: (_who, seg) => {
+          if (!stale()) heardFollow(seg.samples.slice(-16 * FOLLOW_TAIL_MS), gen);
+        },
+        onEnded: () => {
+          if (stale()) return;
+          setPrompterPlaying(false);
+          showStatus('麦克风采集中断了，已停止跟随', 'error');
+        },
+      });
+      await cap.start();
+      if (stale()) return cap.stop();
+      follow.cap = cap;
+      if (follow.provider === 'realtime') {
+        const res = await window.qc.asrStreamStart('follow');
+        if (stale()) return res.ok && window.qc.asrStreamStop(res.id);
+        if (!res.ok) throw new Error(res.error);
+        follow.streamId = res.id;
+      } else {
+        follow.timer = setInterval(() => {
+          const samples = cap.tail(FOLLOW_TAIL_MS);
+          if (samples) heardFollow(samples, gen);
+        }, FOLLOW_EVERY_MS);
+      }
+    } catch (err) {
+      if (stale()) return;
+      setPrompterPlaying(false);
+      showStatus('语音跟随：' + describeMediaError(err, 'mic'), 'error');
+    }
+  }
+
+  // 看不到讲稿时就别再听了：跟随会一直上传麦克风的声音
+  function leaveFollow() {
+    if (!state.prompterPlaying || !S.prompterFollow) return;
+    setPrompterPlaying(false);
+    showStatus('已停止语音跟随，回到提词页可以重新开始', 'info');
+  }
+
+  function stopFollow() {
+    follow.gen++;
+    clearInterval(follow.timer);
+    if (follow.streamId) window.qc.asrStreamStop(follow.streamId);
+    if (follow.cap) follow.cap.stop();
+    Object.assign(follow, { cap: null, streamId: null, timer: null, next: null, target: null });
+  }
+
+  // 一次只发一个请求，等待期间只留最新的一段
+  async function heardFollow(samples, gen) {
+    if (follow.provider === 'realtime') return;
+    if (follow.busy) {
+      follow.next = samples;
+      return;
+    }
+    follow.busy = true;
+    const res = await callTranscribe(toWav(samples, 16000), follow.provider);
+    follow.busy = false;
+    if (gen !== follow.gen) return;
+    if (res.ok) followText(cleanTranscript(res.text));
+    else showStatus(`语音跟随：${res.error}`, 'error');
+    const { next } = follow;
+    follow.next = null;
+    if (next) heardFollow(next, gen);
+  }
+
+  function onFollowEvent(ev) {
+    if (ev.id !== follow.streamId) return;
+    if (ev.type === 'text') followText(ev.text);
+    else if (ev.type === 'error') {
+      setPrompterPlaying(false);
+      showStatus(`语音跟随：${ev.message}`, 'error');
+    }
+  }
+
+  function followText(text) {
+    if (!follow.follower) {
+      // 跟随途中换了讲稿
+      follow.follower = new ScriptFollower($('prompterEdit').value);
+      seekFollow();
+    }
+    if (Date.now() < follow.holdUntil || !follow.follower.update(text)) return;
+    const at = follow.follower.charIndex();
+    markRead(at);
+    follow.target = scrollTopOf(at);
+    if (follow.follower.done()) setTimeout(() => follow.follower && follow.follower.done() && setPrompterPlaying(false), 1500);
+  }
+
+  function guideOffset() {
+    return parseFloat($('prompterStage').style.getPropertyValue('--guide-top')) || 0;
+  }
+
+  // 让讲稿的第 at 个字落在引导带上，应该滚到哪里
+  function scrollTopOf(at) {
+    const view = $('prompterView');
+    const node = view.firstChild;
+    if (!at || !node || node.nodeType !== Node.TEXT_NODE) return 0;
+    const range = document.createRange();
+    range.setStart(node, Math.min(at, node.length) - 1);
+    range.setEnd(node, Math.min(at, node.length));
+    const rect = range.getBoundingClientRect();
+    return Math.max(0, view.scrollTop + rect.top + rect.height / 2 - view.getBoundingClientRect().top - guideOffset());
+  }
+
+  function followStep(view, dt) {
+    if (follow.target === null || Date.now() < follow.holdUntil) return;
+    const left = follow.target - view.scrollTop;
+    if (Math.abs(left) < 1) return;
+    prompterPos = Math.abs(view.scrollTop - prompterPos) > 3 ? view.scrollTop : prompterPos;
+    prompterPos += left * Math.min(1, dt * 4);
+    view.scrollTop = prompterPos;
+  }
+
+  // 已经念过的字变暗
+  function markRead(at) {
+    if (!window.CSS || !CSS.highlights) return;
+    const node = $('prompterView').firstChild;
+    if (!at || !node || node.nodeType !== Node.TEXT_NODE) {
+      CSS.highlights.delete('qc-read');
+      return;
+    }
+    const range = document.createRange();
+    range.setStart(node, 0);
+    range.setEnd(node, Math.min(at, node.length));
+    CSS.highlights.set('qc-read', new Highlight(range));
+  }
+
+  // 从引导带上的那一行接着跟：刚开始时，或用户自己滚过之后
+  function seekFollow() {
+    if (!follow.follower) return;
+    const view = $('prompterView');
+    const box = view.getBoundingClientRect();
+    const pos = view.scrollTop < 4 ? null : document.caretPositionFromPoint(box.left + parseFloat(getComputedStyle(view).paddingLeft) + 1, box.top + guideOffset());
+    const at = pos && pos.offsetNode === view.firstChild ? pos.offset : 0;
+    follow.follower.seek(at);
+    follow.target = null;
+    markRead(at);
+  }
+
+  const FOLLOW_HOLD_MS = 800;
+  const seekWhenSettled = debounce(() => state.prompterPlaying && S.prompterFollow && seekFollow(), FOLLOW_HOLD_MS);
+  function userScrolled() {
+    if (!state.prompterPlaying || !S.prompterFollow) return;
+    follow.holdUntil = Date.now() + FOLLOW_HOLD_MS;
+    seekWhenSettled();
   }
 
   const savePrompterText = debounce((text) => window.qc.setSettings({ prompterText: text }), 500);
@@ -1084,11 +1475,22 @@
     $('prompterSpeed').value = S.prompterSpeed;
     $('prompterFont').value = S.prompterFontSize;
     renderPrompter();
+    renderPlayButton();
+    $('prompterView').addEventListener('wheel', userScrolled, { passive: true });
+    $('prompterFollow').addEventListener('change', (e) => {
+      const on = e.target.checked; // 下面的重绘会改开关，先记下来
+      setPrompterPlaying(false);
+      S.prompterFollow = on;
+      window.qc.setSettings({ prompterFollow: on });
+      renderPlayButton();
+      if (on) showStatus('跟随时会持续把麦克风的声音上传转写，按上传时长计费', 'info');
+    });
     $('btnPrompterEdit').addEventListener('click', () => setPrompterEditing(!state.prompterEditing));
     $('btnPrompterPlay').addEventListener('click', () => setPrompterPlaying(!state.prompterPlaying));
     $('btnPrompterTop').addEventListener('click', () => {
       $('prompterView').scrollTop = 0;
       prompterPos = 0;
+      seekFollow();
     });
     $('prompterEdit').addEventListener('input', (e) => {
       S.prompterText = e.target.value;
@@ -1111,6 +1513,7 @@
     const el = state.activeTab === 'prompter' ? $('prompterView') : $('answerBody');
     const step = state.activeTab === 'prompter' ? (Number(S.prompterFontSize) || 28) * 3 : 80;
     el.scrollBy({ top: dir * step, behavior: 'smooth' });
+    if (state.activeTab === 'prompter') userScrolled();
   }
 
   // -------------------------------------------------------------------------
@@ -1132,6 +1535,7 @@
     $('opacityValue').textContent = Math.round((S.opacity || 1) * 100) + '%';
     $('fontValue').textContent = (S.fontSize || 15) + 'px';
     $('asrOpenaiFields').hidden = S.asrProvider !== 'openai';
+    $('asrRealtimeFields').hidden = !isRealtime();
     $('secretWarning').hidden = !S.secretWarning;
     $('secretWarning').textContent = S.secretWarning || '';
     renderContextCount();
@@ -1139,10 +1543,10 @@
     if (isMac()) {
       hint.className = 'hint warn';
       hint.textContent =
-        '实测 macOS 26 上截整屏、截窗口都看不到本窗口；但个别会议软件的采集方式不同，正式使用前请用手机入会看一眼。最稳的做法是只共享单个窗口（如 PPT、浏览器），本窗口一定不会出现。';
+        'macOS 不保证一定看不到：较新的录屏方式可能拍到本窗口，结果因系统版本和会议软件而异。正式使用前请用手机入会看一眼；最稳的做法是只共享单个窗口（如 PPT、浏览器）。';
     } else {
       hint.className = 'hint';
-      hint.textContent = 'Windows 10 (2004) 及以上有效：共享屏幕、录屏、截图里都不会出现本窗口。';
+      hint.textContent = 'Windows 10 (2004) 及以上由系统排除本窗口。正式使用前仍建议用手机入会确认一次；用手机、相机对着屏幕拍挡不住。';
     }
   }
 
@@ -1154,6 +1558,7 @@
     }
     updateSettingLabels();
     renderShortcutInputs();
+    renderProfiles();
   }
 
   let savedTimer = null;
@@ -1165,15 +1570,289 @@
   }
 
   const pendingPatch = {};
-  const flushPatch = debounce(async () => {
+  const flushPatch = debounce(savePending, 350);
+  async function savePending() {
     const patch = { ...pendingPatch };
+    if (!Object.keys(patch).length) return;
     for (const k of Object.keys(pendingPatch)) delete pendingPatch[k];
     const res = await window.qc.setSettings(patch);
     // 等待保存期间又改过的字段以本地为准，下一轮再保存
     S = { ...res, ...pendingPatch };
     onSettingsChanged(patch);
     flashSaved();
-  }, 350);
+  }
+
+  // -------------------------------------------------------------------------
+  // 多套背景资料
+  // -------------------------------------------------------------------------
+
+  function renderProfiles() {
+    const list = S.profiles || [];
+    for (const id of ['profileSelect', 'profileQuick']) {
+      const el = $(id);
+      el.innerHTML = list.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+      el.value = S.activeProfile;
+    }
+    $('profileQuick').hidden = list.length < 2;
+    $('btnProfileRemove').disabled = list.length < 2;
+    const active = list.find((p) => p.id === S.activeProfile);
+    if (document.activeElement !== $('profileName')) $('profileName').value = active ? active.name : '';
+  }
+
+  // 切换前先把没保存的修改存进原来那套
+  async function doProfile(action, arg) {
+    resetConfirm.profile();
+    try {
+      await savePending();
+      S = { ...(await window.qc.profile(action, arg)), ...pendingPatch };
+      syncFormValue('context');
+      syncFormValue('customPrompt');
+      setImportResult('');
+      renderContextCount();
+      flashSaved();
+    } catch (err) {
+      showStatus(String((err && err.message) || err).replace(/^Error invoking remote method '[^']*': (Error: )?/, ''), 'error');
+    }
+    renderProfiles();
+  }
+
+  function setProfileBusy(busy) {
+    for (const id of ['profileSelect', 'profileQuick', 'btnProfileAdd', 'btnProfileRemove']) $(id).disabled = busy;
+    if (!busy) renderProfiles();
+  }
+
+  // 第一次点变成"确认"，3 秒内再点才执行。返回取消确认的函数，换了要删的对象时调用
+  const resetConfirm = { profile: () => {}, session: () => {} };
+  function confirmClick(btn, fn) {
+    const label = btn.textContent;
+    let timer = null;
+    const reset = () => {
+      clearTimeout(timer);
+      timer = null;
+      btn.textContent = label;
+    };
+    btn.addEventListener('click', () => {
+      if (timer) {
+        reset();
+        fn();
+        return;
+      }
+      btn.textContent = '确认删除？';
+      timer = setTimeout(reset, 3000);
+    });
+    return reset;
+  }
+
+  function setupProfiles() {
+    for (const id of ['profileSelect', 'profileQuick']) $(id).addEventListener('change', (e) => doProfile('activate', e.target.value));
+    $('btnProfileAdd').addEventListener('click', async () => {
+      await doProfile('add', '新资料');
+      $('profileName').focus();
+      $('profileName').select();
+    });
+    $('profileName').addEventListener('change', (e) => doProfile('rename', e.target.value));
+    resetConfirm.profile = confirmClick($('btnProfileRemove'), () => doProfile('remove'));
+  }
+
+  // -------------------------------------------------------------------------
+  // 会话记录
+  // -------------------------------------------------------------------------
+
+  const SESSION_IDLE_MS = 30 * 60 * 1000; // 停了这么久再开始监听，算新的一场
+  let saveChain = Promise.resolve(); // 保存、删除按顺序来，免得删掉的又被存回去
+  let saveTimer = null;
+  const droppedIds = new Set(); // 用户删掉的记录
+
+  function newSessionId() {
+    const d = new Date();
+    const date = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+    const time = `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    return `${date}-${time}-${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
+  }
+
+  // dropped：这一场不再保存（期间开关过"保存对话记录"）
+  function newSession() {
+    // 关着保存时的那场，之后重新打开保存、回答或转写才回来，也不能补存
+    if (state.session && !S.saveSessions) state.session.dropped = true;
+    state.session = { id: newSessionId(), lines: [], answers: [], dropped: false };
+  }
+
+  function sessionRecord(session) {
+    if (!S.saveSessions || session.dropped || droppedIds.has(session.id) || params.get('demo')) return null;
+    const lines = session.lines.filter(isReady);
+    const answers = session.answers.filter((a) => a.text && !isActive(a));
+    if (!lines.length && !answers.length) return null;
+    const times = [...lines, ...answers].map((x) => x.ts);
+    return {
+      id: session.id,
+      startedAt: times.reduce((a, b) => Math.min(a, b)),
+      updatedAt: times.reduce((a, b) => Math.max(a, b)),
+      lines: lines.map(({ who, ts, text }) => ({ who, ts, text })),
+      answers: answers.map(({ ts, question, text }) => ({ ts, question, text })),
+    };
+  }
+
+  function queueSaveSession() {
+    if (!saveTimer) saveTimer = setTimeout(saveSessionNow, 2000);
+  }
+
+  function saveSessionNow() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    return saveSession(state.session);
+  }
+
+  function saveSession(session) {
+    saveChain = saveChain
+      .then(() => {
+        const record = sessionRecord(session);
+        return record && window.qc.saveSession(record);
+      })
+      .catch((err) => showStatus(`会话记录没有保存成功：${(err && err.message) || err}`, 'error'));
+    return saveChain;
+  }
+
+  // 退出时不能排队等前一次保存，直接同步存
+  function saveSessionOnExit() {
+    const record = sessionRecord(state.session);
+    if (record) window.qc.saveSessionSync(record);
+  }
+
+  function endSession() {
+    saveSessionNow();
+    newSession();
+  }
+
+  function idleTooLong() {
+    const last = state.lines[state.lines.length - 1];
+    return Boolean(last) && Date.now() - last.ts > SESSION_IDLE_MS;
+  }
+
+  const history = { id: null, busy: null };
+
+  function dateLabel(ts) {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  async function showHistoryList() {
+    history.id = null;
+    $('historyDetail').hidden = true;
+    $('historyList').hidden = false;
+    await saveSessionNow();
+    const list = await window.qc.listSessions();
+    if (history.id) return; // 等待期间已经点开了一条
+    $('historyList').innerHTML = list.length
+      ? list
+          .map(
+            (s) =>
+              `<button class="session" data-session="${esc(s.id)}"><b>${esc(s.title)}</b><span>${dateLabel(s.startedAt)} · ${s.lineCount} 句对话 · ${s.answerCount} 条回答${s.hasSummary ? ' · 已总结' : ''}</span></button>`
+          )
+          .join('')
+      : `<div class="empty-hint"><p class="lead">还没有记录。</p><p>${S.saveSessions ? '监听或提问后，对话和回答会自动存在这台电脑上。' : '"保存对话记录"已关闭，可以在设置里打开。'}</p></div>`;
+  }
+
+  async function openSession(id) {
+    if (id !== history.id) resetConfirm.session();
+    history.id = id;
+    renderSession(await window.qc.getSession(id));
+  }
+
+  function renderSession(s) {
+    if (!s) return showHistoryList();
+    if (s.id !== history.id) return;
+    $('historyList').hidden = true;
+    $('historyDetail').hidden = false;
+    $('sessionTitle').value = s.title;
+    $('sessionTitle').placeholder = dateLabel(s.startedAt);
+    const busy = history.busy === s.id;
+    $('btnSummarize').disabled = busy || !s.lines.length;
+    $('btnSummarize').textContent = busy ? '总结中…' : s.summary ? '重新总结' : '生成总结';
+    const stale = s.summary && s.lines.length > s.summary.lineCount ? '<p class="thinking">总结之后又有新的对话，可以重新总结。</p>' : '';
+    $('sessionBody').innerHTML =
+      (s.summary ? `<section class="summary">${renderMarkdownLite(s.summary.text, true)}${stale}</section>` : '') +
+      (s.lines.length
+        ? `<h3>对话</h3>${s.lines.map((l) => `<div class="line ${l.who === 'me' ? 'me' : 'them'}"><span class="t">${clock(l.ts)}</span><span class="who">${l.who === 'me' ? '我' : '对方'}</span><span class="txt">${esc(l.text)}</span></div>`).join('')}`
+        : '') +
+      (s.answers.length ? `<h3>AI 回答建议</h3>${s.answers.map((a) => `<div class="past"><p class="q">${clock(a.ts)} ${esc(a.question || '手动生成')}</p>${renderMarkdownLite(a.text)}</div>`).join('')}` : '');
+  }
+
+  async function summarizeSession() {
+    const { id } = history;
+    if (!id || history.busy) return;
+    await saveSessionNow(); // 正在进行的这场，先把最新内容存下去
+    history.busy = id;
+    openSession(id);
+    const res = await window.qc.summarizeSession(id);
+    history.busy = null;
+    if (!res.ok) showStatus(`总结失败：${res.error}`, 'error');
+    if (history.id === id) openSession(id);
+  }
+
+  async function exportSession() {
+    try {
+      await saveSessionNow(); // 正在进行的这场，先把最新内容存下去
+      const name = await window.qc.exportSession(history.id);
+      if (name) showStatus(`已导出：${name}`, 'info');
+    } catch (err) {
+      showStatus(`导出失败：${(err && err.message) || err}`, 'error');
+    }
+  }
+
+  async function removeSession() {
+    const { id } = history;
+    // 刚清空的那场可能还有一句没转写完，也不能再存回去
+    droppedIds.add(id);
+    if (state.session.id === id) newSession();
+    saveChain = saveChain.then(() => window.qc.removeSession(id)).catch((err) => showStatus(`删除失败：${(err && err.message) || err}`, 'error'));
+    await saveChain;
+    showHistoryList();
+  }
+
+  function setupHistory() {
+    $('historyList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-session]');
+      if (btn) openSession(btn.dataset.session);
+    });
+    $('btnHistoryBack').addEventListener('click', showHistoryList);
+    $('sessionTitle').addEventListener('change', (e) => window.qc.renameSession(history.id, e.target.value));
+    $('btnSummarize').addEventListener('click', summarizeSession);
+    $('btnExport').addEventListener('click', exportSession);
+    resetConfirm.session = confirmClick($('btnSessionRemove'), removeSession);
+    window.addEventListener('pagehide', saveSessionOnExit); // 退出前把最后几秒存下去
+  }
+
+  // -------------------------------------------------------------------------
+  // 更新
+  // -------------------------------------------------------------------------
+
+  function renderUpdate(u) {
+    const btn = $('btnUpdate');
+    const text = {
+      available: `有新版本 ${u.version}`,
+      downloading: `正在下载 ${u.version}（${u.percent}%）`,
+      ready: `${u.version} 已下载好`,
+      error: `更新失败：${u.message}`,
+    }[u.status];
+    $('updateText').textContent = text || `当前版本 ${S.version || ''}`;
+    btn.hidden = !['available', 'ready', 'error'].includes(u.status);
+    btn.textContent = u.status === 'ready' ? '重启并更新' : u.status === 'available' && u.selfUpdate ? '下载更新' : '打开下载页';
+    $('btnCheckUpdate').hidden = Boolean(text);
+  }
+
+  async function checkUpdate() {
+    $('updateText').textContent = '正在检查…';
+    const res = await window.qc.checkUpdate();
+    if (!res.ok) $('updateText').textContent = res.error;
+    else if (!res.update.status) $('updateText').textContent = `已经是最新版 ${S.version}`;
+    else renderUpdate(res.update);
+  }
+
+  function setupUpdate() {
+    renderUpdate({ status: '' });
+    $('btnCheckUpdate').addEventListener('click', checkUpdate);
+    $('btnUpdate').addEventListener('click', () => window.qc.applyUpdate());
+  }
 
   function onSettingsChanged(patch) {
     applyLook();
@@ -1187,8 +1866,8 @@
     if (!missingKeys().length) hideStatusIf(keyNotice);
     // 和本次监听开始时的声音来源对比
     const src = state.listenSources;
-    if (state.listening && src && ['captureMic', 'captureSystem', 'micDeviceId'].some((k) => k in patch && src[k] !== S[k])) {
-      showStatus('声音来源已修改，停止后重新开始监听生效', 'info');
+    if (state.listening && src && Object.keys(src).some((k) => k in patch && src[k] !== S[k])) {
+      showStatus('声音来源或转写服务已修改，停止后重新开始监听生效', 'info');
     }
   }
 
@@ -1250,13 +1929,7 @@
     btn.disabled = true;
     out.className = 'test-result';
     out.textContent = '测试中…';
-    // 先把还没保存的修改保存掉
-    if (Object.keys(pendingPatch).length) {
-      const patch = { ...pendingPatch };
-      for (const k of Object.keys(pendingPatch)) delete pendingPatch[k];
-      S = { ...(await window.qc.setSettings(patch)), ...pendingPatch };
-      onSettingsChanged(patch);
-    }
+    await savePending(); // 先把还没保存的修改保存掉
     const res = await fn();
     out.className = 'test-result ' + (res.ok ? 'ok' : 'err');
     out.textContent = res.message;
@@ -1270,6 +1943,11 @@
       const el = e.target;
       if (!el.name || !(el.name in S)) return;
       const v = readField(el);
+      if (el.name === 'saveSessions' && S.saveSessions !== v) {
+        // 关着的时候说的话，重新打开后也不能补存进去。要赶在 S 变化之前换一场，不能等设置存完
+        state.session.dropped = true;
+        newSession();
+      }
       S[el.name] = v;
       pendingPatch[el.name] = v;
       if (el.name === 'opacity' || el.name === 'fontSize') applyLook();
@@ -1359,7 +2037,10 @@
       refreshPerms();
       onboard.timer = setInterval(refreshPerms, 2000); // 用户在系统设置里改了，这里跟着更新
     }
-    if (step === 4) $('obAsrName').textContent = S.asrProvider === 'openai' ? `你选的转写服务（${S.asrBaseUrl}）` : ' DeepSeek ';
+    if (step === 4) {
+      $('obAsrName').textContent = isRealtime() ? '阿里云百炼' : S.asrProvider === 'openai' ? `你选的转写服务（${S.asrBaseUrl}）` : ' DeepSeek ';
+      $('obSilence').textContent = isRealtime() ? '静音也会上传' : '静音不上传';
+    }
     renderOnboard();
   }
 
@@ -1535,6 +2216,13 @@
         if (state.activeTab !== 'prompter') showTab('prompter');
         setPrompterPlaying(!state.prompterPlaying);
         break;
+      case 'shot':
+        if (state.activeTab !== 'assist') showTab('assist');
+        askShot();
+        break;
+      case 'windowHidden':
+        leaveFollow();
+        break;
       case 'openSettings':
         showTab('settings');
         break;
@@ -1563,7 +2251,7 @@
       ['me', '这个要看改动范围。', 21000],
       ['them', '如果先只改新手引导和首页推荐这两块呢？', 9000],
     ];
-    state.lines = rows.map(([who, text, ago]) => ({ id: ++lineSeq, who, text, ts: now - ago, pending: false, question: who === 'them' && isQuestion(text) }));
+    state.lines = rows.map(([who, text, ago]) => ({ id: ++lineSeq, who, text, ts: now - ago, pending: false, question: who === 'them' && isQuestion(text), session: state.session }));
     state.lines.push({ id: ++lineSeq, who: 'me', text: '', ts: now - 1500, pending: true });
     state.answers.push({
       id: 'demo1',
@@ -1614,7 +2302,7 @@
     const gen = ++state.listenGen;
     state.starting = false;
     state.listening = true;
-    state.listenSources = { captureMic: false, captureSystem: true, micDeviceId: S.micDeviceId };
+    state.listenSources = { ...listenSettings(), captureMic: false, captureSystem: true };
     closeOnboard(); // 测试直接看助手页
     await addCapture('them', dest.stream, gen);
     updateListenUI();
@@ -1631,6 +2319,7 @@
 
   async function init() {
     S = await window.qc.getSettings();
+    newSession();
     document.body.classList.toggle('mac', isMac());
     document.body.classList.toggle('win', S.platform === 'win32');
     applyLook();
@@ -1638,9 +2327,14 @@
     setupAssist();
     setupPrompter();
     setupSettings();
+    setupProfiles();
+    setupHistory();
+    setupUpdate();
     setupOnboard();
     fillSettingsForm();
     window.qc.onAiEvent(onAiEvent);
+    window.qc.onAsrEvent(onAsrEvent);
+    window.qc.onUpdate(renderUpdate);
     window.qc.onShortcut(onShortcut);
     window.qc.onState(onAppState);
     window.qc.onTestAudio((bytes) => playTestAudio(bytes).catch((err) => showStatus('测试音频失败：' + err.message)));

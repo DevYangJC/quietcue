@@ -22,8 +22,12 @@ const {
   systemPreferences,
 } = require('electron');
 const { createSSEParser } = require('./lib/sse');
-const { buildMessages } = require('./lib/prompt');
+const { buildMessages, buildSummaryMessages } = require('./lib/prompt');
 const { withRetry, describeError, HttpError } = require('./lib/retry');
+const { createSessionStore, toMarkdown, exportName } = require('./lib/sessions');
+const profiles = require('./lib/profiles');
+const { openAsrStream, checkStreamUrl } = require('./lib/asr-stream');
+const { parseRelease } = require('./lib/update');
 const { clampSetting, normalizeSettings, idsToAbort } = require('./lib/settings');
 const { extractText, ExtractError, SUPPORTED_EXTS, MAX_FILE_BYTES } = require('./lib/extract');
 
@@ -49,6 +53,7 @@ const DEFAULT_SHORTCUTS = {
   scrollUp: IS_WIN ? 'Control+Alt+PageUp' : 'CommandOrControl+Alt+Up',
   scrollDown: IS_WIN ? 'Control+Alt+PageDown' : 'CommandOrControl+Alt+Down',
   prompterPlay: 'CommandOrControl+Alt+P',
+  shot: 'CommandOrControl+Alt+S',
 };
 
 const SHORTCUT_NAMES = {
@@ -59,6 +64,7 @@ const SHORTCUT_NAMES = {
   scrollUp: '向上滚动',
   scrollDown: '向下滚动',
   prompterPlay: '提词滚动',
+  shot: '截图提问',
 };
 
 const DEFAULTS = {
@@ -66,7 +72,10 @@ const DEFAULTS = {
   deepseekBaseUrl: 'https://api.deepseek.com',
   chatModel: 'deepseek-flash',
   thinking: false,
-  asrProvider: 'deepseek', // deepseek | openai
+  asrProvider: 'deepseek', // deepseek | openai | realtime（阿里云百炼，边说边出字）
+  rtUrl: '',
+  rtKey: '',
+  rtModel: 'paraformer-realtime-v2',
   asrBaseUrl: 'https://api.siliconflow.cn/v1',
   asrKey: '',
   asrModel: 'FunAudioLLM/SenseVoiceSmall',
@@ -77,8 +86,10 @@ const DEFAULTS = {
   vadSensitivity: 0.5,
   pauseMs: 700, // 对方停顿多久算说完一句（400~1500）
   autoAnswer: true,
-  context: '',
-  customPrompt: '',
+  profiles: null, // 多套背景资料，见 lib/profiles.js
+  activeProfile: '',
+  saveSessions: true, // 对话记录存在本机
+  checkUpdates: true,
   opacity: 0.94,
   fontSize: 15,
   contentProtection: true,
@@ -87,12 +98,13 @@ const DEFAULTS = {
   prompterText: '',
   prompterSpeed: 30,
   prompterFontSize: 28,
+  prompterFollow: false, // 跟着说话滚动
   bounds: null,
   onboarded: false, // 是否走完新手引导
   shortcuts: { ...DEFAULT_SHORTCUTS },
 };
 
-const SECRET_KEYS = ['deepseekKey', 'asrKey'];
+const SECRET_KEYS = ['deepseekKey', 'asrKey', 'rtKey'];
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
 const secretErrors = new Set();
 let secretsPlaintext = false;
@@ -134,10 +146,18 @@ function loadSettings() {
   } catch (_) {
     raw = {};
   }
-  return normalizeSettings(raw, DEFAULTS);
+  const out = normalizeSettings(raw, DEFAULTS);
+  // 从没有会话记录的旧版升级上来的，没看过相关说明，不替他打开
+  if (out.onboarded && typeof raw.saveSessions !== 'boolean') out.saveSessions = false;
+  Object.assign(out, profiles.normalizeProfiles(out));
+  // 旧版的单份资料已经迁移到 profiles 里，不再保留
+  delete out.context;
+  delete out.customPrompt;
+  return out;
 }
 
 let settings = loadSettings();
+const sessions = createSessionStore(path.join(app.getPath('userData'), 'sessions'));
 
 function getSecret(key) {
   return decryptSecret(key, settings[key]);
@@ -159,6 +179,11 @@ function publicSettings() {
   const out = { ...settings, shortcuts: { ...settings.shortcuts } };
   for (const k of SECRET_KEYS) out[k] = getSecret(k);
   delete out.bounds;
+  const active = profiles.activeOf(settings);
+  out.context = active.context;
+  out.customPrompt = active.customPrompt;
+  out.profiles = settings.profiles.map((p) => ({ id: p.id, name: p.name }));
+  out.version = app.getVersion();
   out.platform = process.platform;
   out.defaultShortcuts = DEFAULT_SHORTCUTS;
   out.protectionForced = devEnv('QC_NO_PROTECT') === '1';
@@ -248,6 +273,10 @@ function applyProtection() {
   win.setContentProtection(Boolean(settings.contentProtection) && devEnv('QC_NO_PROTECT') !== '1');
 }
 
+function applyOpacity() {
+  if (win && !win.isDestroyed()) win.setOpacity(Math.min(1, Math.max(0.3, Number(settings.opacity) || 0.94)));
+}
+
 function applyDock() {
   if (!IS_MAC || !app.dock) return;
   if (settings.hideDockIcon) app.dock.hide();
@@ -295,7 +324,7 @@ function createWindow() {
   // 显示 Dock 图标时无法盖在其他应用的全屏空间上（macOS 限制），设置页有说明
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   if (IS_MAC && typeof win.setHiddenInMissionControl === 'function') win.setHiddenInMissionControl(true);
-  win.setOpacity(Math.min(1, Math.max(0.3, Number(settings.opacity) || 0.94)));
+  applyOpacity();
 
   // 不允许页面跳走或弹新窗口（比如把文件、链接拖进窗口）
   win.webContents.on('will-navigate', (e, url) => {
@@ -313,7 +342,10 @@ function createWindow() {
     else win.show();
   });
   win.on('show', updateTrayMenu);
-  win.on('hide', updateTrayMenu);
+  win.on('hide', () => {
+    updateTrayMenu();
+    sendToRenderer('shortcut', 'windowHidden');
+  });
 
   let saveTimer = null;
   const rememberBounds = () => {
@@ -421,6 +453,7 @@ function registerShortcuts() {
     scrollUp: () => runShortcut('scrollUp'),
     scrollDown: () => runShortcut('scrollDown'),
     prompterPlay: () => runShortcut('prompterPlay'),
+    shot: () => runShortcut('shot'),
   };
   const seen = new Map();
   for (const [name, fn] of Object.entries(handlers)) {
@@ -591,11 +624,11 @@ function multipart(fields, file) {
   return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
-async function transcribe(wav) {
+async function transcribe(wav, provider = settings.asrProvider) {
   const buf = toBuffer(wav);
   if (!buf || buf.length < 100) throw new Error('音频为空');
   if (buf.length > 8 * 1024 * 1024) throw new Error('音频太大');
-  const useDeepseek = settings.asrProvider !== 'openai';
+  const useDeepseek = provider !== 'openai';
   const key = useDeepseek ? getSecret('deepseekKey') : getSecret('asrKey');
   if (!key) throw new Error(useDeepseek ? '还没填 DeepSeek API Key（设置页）' : '还没填转写服务的 API Key（设置页）');
 
@@ -647,7 +680,7 @@ function sanitizeAsk(payload) {
         .filter((l) => l && typeof l.text === 'string')
         .map((l) => ({ who: l.who === 'me' ? 'me' : 'them', text: l.text.slice(0, 2000), ts: Number(l.ts) || Date.now() }))
     : [];
-  return { transcript, extra: typeof p.extra === 'string' ? p.extra.slice(0, 4000) : '' };
+  return { transcript, extra: typeof p.extra === 'string' ? p.extra.slice(0, 4000) : '', shot: p.shot === true };
 }
 
 const CONNECT_TIMEOUT_MS = 25000;
@@ -671,13 +704,16 @@ async function askStream(id, payload) {
   };
 
   try {
-    const { transcript, extra } = sanitizeAsk(payload);
-    const messages = buildMessages({ transcript, context: settings.context, customPrompt: settings.customPrompt, extra });
+    const { transcript, extra, shot } = sanitizeAsk(payload);
+    const { context, customPrompt } = profiles.activeOf(settings);
+    const image = shot ? await captureScreen() : '';
+    if (ctrl.signal.aborted) return send({ type: 'cancelled' });
+    const messages = buildMessages({ transcript, context, customPrompt, extra, image });
     arm(CONNECT_TIMEOUT_MS, `连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒没有响应）`);
     const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify(chatBody(messages, true)),
+      body: JSON.stringify({ ...chatBody(messages, true), ...(shot ? { model: visionModel() } : {}) }),
       signal: ctrl.signal,
     });
     if (!res.ok) throw new Error(await readError(res));
@@ -731,6 +767,184 @@ async function askStream(id, payload) {
   } finally {
     clearTimeout(timer);
     inflight.delete(id);
+  }
+}
+
+// DeepSeek 目前只有 flash 能看图；用别家接口时按用户填的模型来
+function visionModel() {
+  const model = settings.chatModel || DEFAULTS.chatModel;
+  return isDeepseekHost() && !/flash/i.test(model) ? 'deepseek-flash' : model;
+}
+
+const SHOT_MAX_SIDE = 2048;
+
+// 一张一张截：同时截两张时，先完成的会把窗口恢复显示，结果被另一张拍进去
+let shotQueue = Promise.resolve();
+function captureScreen() {
+  const shot = shotQueue.then(grabScreen);
+  shotQueue = shot.catch(() => {});
+  return shot;
+}
+
+// 截下鼠标所在的那块屏幕，返回 data URL。只在内存里，不存文件
+async function grabScreen() {
+  if (IS_MAC && systemPreferences.getMediaAccessStatus('screen') !== 'granted') {
+    throw new Error('没有"屏幕与系统录音"权限：请到 设置 → 声音来源 打开权限，授权后重启应用');
+  }
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const { width, height } = display.size;
+  const scale = Math.min(display.scaleFactor, SHOT_MAX_SIDE / Math.max(width, height));
+  // 本窗口不该进截图：Windows 靠防录屏排除，其他情况先变透明
+  const fade = win && win.isVisible() && (IS_MAC || !settings.contentProtection || devEnv('QC_NO_PROTECT') === '1');
+  try {
+    if (fade) {
+      win.setOpacity(0);
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: { width: Math.round(width * scale), height: Math.round(height * scale) },
+    });
+    const source = sources.find((s) => s.display_id === String(display.id)) || (sources.length === 1 ? sources[0] : null);
+    if (!source || source.thumbnail.isEmpty()) throw new Error('截屏失败，没有拿到画面');
+    return `data:image/jpeg;base64,${source.thumbnail.toJPEG(85).toString('base64')}`;
+  } finally {
+    if (fade) applyOpacity();
+  }
+}
+
+async function summarize(id) {
+  const session = sessions.get(id);
+  if (!session) throw new Error('这条记录不在了');
+  if (!session.lines.length) throw new Error('这条记录里没有对话，没法总结');
+  const key = getSecret('deepseekKey');
+  if (!key) throw new Error('还没填 DeepSeek API Key（设置页）');
+  const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...chatBody(buildSummaryMessages(session), false), max_tokens: settings.thinking ? 12000 : 4000 }),
+    signal: AbortSignal.timeout(180000),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  const json = await res.json();
+  const choice = json.choices && json.choices[0];
+  const text = String((choice && choice.message && choice.message.content) || '').trim();
+  if (!text) throw new Error('模型没有返回内容（可能被内容审核拦截）');
+  return sessions.update(id, {
+    summary: choice.finish_reason === 'length' ? `${text}\n\n（总结太长，后面被截断了）` : text,
+    lineCount: session.lines.length, // 等结果期间可能又说了新的话
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 实时转写：声音由页面采集后传过来，每个声道一条连接
+// ---------------------------------------------------------------------------
+
+const asrStreams = new Map();
+let asrStreamSeq = 0;
+
+function realtimeOptions() {
+  const key = getSecret('rtKey');
+  const url = String(settings.rtUrl || '').trim();
+  if (!key) throw new Error('还没填实时转写的 API Key（设置页）');
+  const bad = checkStreamUrl(url);
+  if (bad) throw new Error(bad);
+  return { url, key, model: settings.rtModel || DEFAULTS.rtModel, language: settings.asrLanguage, pauseMs: settings.pauseMs };
+}
+
+function startAsrStream(who) {
+  const id = ++asrStreamSeq;
+  const send = (ev) => sendToRenderer('asr:event', { id, who, ...ev });
+  const stream = openAsrStream({
+    ...realtimeOptions(),
+    onText: (t) => send({ type: 'text', ...t }),
+    onError: (message) => send({ type: 'error', message }),
+    onClose: () => {
+      asrStreams.delete(id);
+      send({ type: 'closed' });
+    },
+  });
+  asrStreams.set(id, stream);
+  return id;
+}
+
+function testRealtime() {
+  return new Promise((resolve, reject) => {
+    let error = '';
+    let started = false;
+    const stream = openAsrStream({
+      ...realtimeOptions(),
+      onStart: () => {
+        started = true;
+        stream.close();
+      },
+      onText: () => {},
+      onError: (message) => (error = message),
+      onClose: () => (started ? resolve('实时转写接口正常') : reject(new Error(error || '连接被关闭'))),
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 检查更新
+// ---------------------------------------------------------------------------
+
+const RELEASES_URL = 'https://github.com/stargif/quietcue/releases/latest';
+const RELEASES_API = 'https://api.github.com/repos/stargif/quietcue/releases/latest';
+
+// 能自己装的：Windows 安装版、签过名的 macOS 版。便携版和没签名的 macOS 版只能提示去下载
+const CAN_SELF_UPDATE =
+  app.isPackaged && (IS_WIN ? !process.env.PORTABLE_EXECUTABLE_DIR : IS_MAC && require('../package.json').signedBuild === true);
+
+// status：'' 没有更新，available，downloading，ready，error
+let update = { status: '', version: '', selfUpdate: CAN_SELF_UPDATE, percent: 0, message: '' };
+let updater = null;
+
+function setUpdate(patch) {
+  update = { ...update, ...patch };
+  sendToRenderer('update:state', update);
+}
+
+async function checkUpdate() {
+  if (['downloading', 'ready'].includes(update.status)) return update;
+  const res = await net.fetch(devEnv('QC_UPDATE_API') || RELEASES_API, {
+    headers: { Accept: 'application/vnd.github+json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`检查更新失败：HTTP ${res.status}`);
+  const found = parseRelease(await res.json(), app.getVersion());
+  setUpdate(found ? { status: 'available', version: found.version, message: '' } : { status: '', version: '', message: '' });
+  return update;
+}
+
+function getUpdater() {
+  if (updater) return updater;
+  updater = require('electron-updater').autoUpdater;
+  updater.autoDownload = false;
+  updater.autoInstallOnAppQuit = false; // 只在用户点了之后才装
+  updater.on('download-progress', (p) => setUpdate({ percent: Math.round(p.percent) }));
+  updater.on('update-downloaded', (info) => setUpdate({ status: 'ready', version: info.version }));
+  updater.on('error', (err) => setUpdate({ status: 'error', message: errMsg(err).slice(0, 200) }));
+  return updater;
+}
+
+async function applyUpdate() {
+  if (update.status === 'ready') {
+    quitting = true; // 否则窗口的 close 会被拦成隐藏
+    getUpdater().quitAndInstall();
+    return;
+  }
+  if (!CAN_SELF_UPDATE || update.status === 'error') {
+    await shell.openExternal(RELEASES_URL);
+    return;
+  }
+  if (update.status !== 'available') return;
+  setUpdate({ status: 'downloading', percent: 0 });
+  try {
+    await getUpdater().checkForUpdates();
+    await getUpdater().downloadUpdate();
+  } catch (err) {
+    setUpdate({ status: 'error', message: errMsg(err).slice(0, 200) });
   }
 }
 
@@ -792,24 +1006,29 @@ async function extractFiles(items, opts = {}) {
   return { files, errors };
 }
 
-async function pickContextFiles() {
-  // macOS 上选文件窗口以 sheet 形式挂在悬浮窗上，比悬浮窗宽得多；悬浮窗贴着屏幕边时系统会把它挪开
-  // 给 sheet 腾地方。记下原来的位置，选完放回原处
+// macOS 上选文件窗口以 sheet 形式挂在悬浮窗上，比悬浮窗宽得多；悬浮窗贴着屏幕边时系统会把它挪开
+// 给 sheet 腾地方。记下原来的位置，选完放回原处
+async function withFileDialog(open) {
   const before = win && !win.isDestroyed() ? win.getPosition() : null;
-  let res;
   try {
-    res = await dialog.showOpenDialog(win, {
-      title: '导入背景资料',
-      buttonLabel: '导入',
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: '文档（txt、md、docx、pdf）', extensions: SUPPORTED_EXTS.map((e) => e.slice(1)) }],
-    });
+    return await open();
   } finally {
     if (before && win && !win.isDestroyed()) {
       const [x, y] = win.getPosition();
       if (x !== before[0] || y !== before[1]) win.setPosition(before[0], before[1]);
     }
   }
+}
+
+async function pickContextFiles() {
+  const res = await withFileDialog(() =>
+    dialog.showOpenDialog(win, {
+      title: '导入背景资料',
+      buttonLabel: '导入',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: '文档（txt、md、docx、pdf）', extensions: SUPPORTED_EXTS.map((e) => e.slice(1)) }],
+    })
+  );
   if (res.canceled || !res.filePaths.length) return { canceled: true, files: [], errors: [] };
   return extractFiles(
     res.filePaths.map((p) => ({
@@ -840,7 +1059,7 @@ function coerceSetting(k, v) {
 
 function applySettingSideEffects(changed) {
   if (!win) return;
-  if ('opacity' in changed) win.setOpacity(Math.min(1, Math.max(0.3, Number(settings.opacity) || 0.94)));
+  if ('opacity' in changed) applyOpacity();
   if ('contentProtection' in changed) applyProtection();
   if ('hideDockIcon' in changed) {
     applyDock();
@@ -856,8 +1075,12 @@ function setupIpc() {
   handle('settings:set', (_e, patch) => {
     if (!patch || typeof patch !== 'object') return publicSettings();
     const changed = {};
+    // 资料正文写进当前那套
+    const text = {};
+    for (const k of ['context', 'customPrompt']) if (typeof patch[k] === 'string') text[k] = patch[k].slice(0, 200000);
+    if (Object.keys(text).length) Object.assign(settings, profiles.patchProfile(settings, settings.activeProfile, text));
     for (const [k, v] of Object.entries(patch)) {
-      if (!(k in DEFAULTS) || k === 'bounds') continue;
+      if (!(k in DEFAULTS) || ['bounds', 'profiles', 'activeProfile'].includes(k)) continue;
       if (SECRET_KEYS.includes(k)) {
         const val = String(v || '').trim();
         if (val !== getSecret(k) || secretErrors.has(k)) {
@@ -886,6 +1109,85 @@ function setupIpc() {
     return publicSettings();
   });
 
+  const PROFILE_ACTIONS = {
+    add: (name) => profiles.addProfile(settings, name),
+    rename: (name) => profiles.patchProfile(settings, settings.activeProfile, { name: String(name || '') }),
+    remove: () => profiles.removeProfile(settings, settings.activeProfile),
+    activate: (id) => profiles.activateProfile(settings, id),
+  };
+  handle('profiles:do', (_e, action, arg) => {
+    if (!Object.hasOwn(PROFILE_ACTIONS, action)) throw new Error('不支持的操作');
+    const next = PROFILE_ACTIONS[action](arg);
+    settings.profiles = next.profiles;
+    settings.activeProfile = next.activeProfile;
+    saveSettings();
+    return publicSettings();
+  });
+
+  const saveSession = (raw) => {
+    if (settings.saveSessions && raw && typeof raw === 'object') sessions.save({ ...raw, profile: profiles.activeOf(settings).name });
+  };
+  handle('sessions:save', (_e, raw) => saveSession(raw));
+  // 页面关闭时用：异步的来不及送到
+  ipcMain.on('sessions:save-sync', (e, raw) => {
+    try {
+      if (fromApp(e)) saveSession(raw);
+    } catch (err) {
+      console.error('退出前保存会话记录失败', err);
+    }
+    e.returnValue = null; // 不设的话页面会一直卡住
+  });
+  handle('sessions:list', () => sessions.list());
+  handle('sessions:get', (_e, id) => sessions.get(id));
+  handle('sessions:rename', (_e, id, title) => sessions.update(id, { title: String(title || '') }));
+  handle('sessions:remove', (_e, id) => sessions.remove(id));
+  handle('sessions:summarize', async (_e, id) => {
+    try {
+      return { ok: true, session: await summarize(id) };
+    } catch (err) {
+      return { ok: false, error: describeError(err) };
+    }
+  });
+  handle('sessions:export', async (_e, id) => {
+    const session = sessions.get(id);
+    if (!session) throw new Error('这条记录不在了');
+    const res = await withFileDialog(() =>
+      dialog.showSaveDialog(win, {
+        title: '导出记录',
+        defaultPath: path.join(app.getPath('documents'), exportName(session)),
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      })
+    );
+    if (res.canceled || !res.filePath) return '';
+    await fs.promises.writeFile(res.filePath, toMarkdown(session));
+    return path.basename(res.filePath);
+  });
+
+  handle('asr:stream-start', (_e, who) => {
+    try {
+      return { ok: true, id: startAsrStream(String(who).slice(0, 10)) };
+    } catch (err) {
+      return { ok: false, error: errMsg(err) };
+    }
+  });
+  ipcMain.on('asr:stream-push', (e, id, samples) => {
+    const stream = fromApp(e) && asrStreams.get(id);
+    if (stream && samples instanceof Float32Array && samples.length <= 48000) stream.push(samples);
+  });
+  handle('asr:stream-stop', (_e, id) => {
+    const stream = asrStreams.get(id);
+    if (stream) stream.finish();
+  });
+
+  handle('update:check', async () => {
+    try {
+      return { ok: true, update: await checkUpdate() };
+    } catch (err) {
+      return { ok: false, error: describeError(err) };
+    }
+  });
+  handle('update:apply', () => applyUpdate());
+
   handle('files:pick', () => pickContextFiles());
   // 拖进窗口的文件由页面读成字节传过来；当提词稿时保留连续空行
   handle('files:extract', (_e, list, opts) =>
@@ -898,9 +1200,9 @@ function setupIpc() {
     )
   );
 
-  handle('asr:transcribe', async (_e, wav) => {
+  handle('asr:transcribe', async (_e, wav, provider) => {
     try {
-      return { ok: true, text: await transcribe(wav) };
+      return { ok: true, text: await transcribe(wav, provider) };
     } catch (err) {
       return { ok: false, error: errMsg(err) };
     }
@@ -929,6 +1231,7 @@ function setupIpc() {
 
   handle('test:asr', async () => {
     try {
+      if (settings.asrProvider === 'realtime') return { ok: true, message: await testRealtime() };
       const text = await transcribe(silentWav(1));
       return { ok: true, message: `转写接口正常（静音测试返回：${JSON.stringify(text)}）` };
     } catch (err) {
@@ -987,6 +1290,9 @@ app.whenReady().then(() => {
   createWindow();
   createTray();
   registerShortcuts();
+  if (settings.checkUpdates && (app.isPackaged || devEnv('QC_UPDATE_API'))) {
+    setTimeout(() => checkUpdate().catch((err) => console.error('检查更新失败', errMsg(err))), 5000);
+  }
 });
 
 app.on('before-quit', () => {

@@ -42,13 +42,14 @@
   }
 
   class StreamCapture {
-    constructor({ who, stream, sensitivity, maxSilenceMs, onSegment, onLevel, onEnded }) {
+    constructor({ who, stream, sensitivity, maxSilenceMs, earlyMs, onEarly, onAudio, onSegment, onLevel, onEnded }) {
       this.who = who;
       this.stream = stream;
       this.onSegment = onSegment;
+      this.onAudio = onAudio || (() => {}); // 每一小块 16k 声音，实时转写用
       this.onLevel = onLevel || (() => {});
       this.onEnded = onEnded || (() => {});
-      this.segmenter = new Segmenter({ sampleRate: 16000, sensitivity, maxSilenceMs });
+      this.segmenter = new Segmenter({ sampleRate: 16000, sensitivity, maxSilenceMs, earlyMs, onEarly: (snap) => onEarly && onEarly(this.who, snap) });
       this.nodes = [];
       this.lastLevelAt = 0;
       this.peakLevel = 0;
@@ -84,6 +85,7 @@
     _onChunk(chunk) {
       if (this.stopped) return;
       const down = this.downsampler.process(chunk);
+      this.onAudio(down);
       const segments = this.segmenter.push(down);
       if (this.segmenter.level > this.peakLevel) this.peakLevel = this.segmenter.level;
       const now = performance.now();
@@ -96,6 +98,10 @@
 
     isSpeaking() {
       return this.segmenter.isSpeaking();
+    }
+
+    tail(ms) {
+      return this.segmenter.tail(ms);
     }
 
     setSensitivity(v) {

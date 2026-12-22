@@ -74,6 +74,11 @@
       this.preRollMs = opts.preRollMs == null ? 300 : opts.preRollMs;
       this.onsetFrames = opts.onsetFrames == null ? 3 : opts.onsetFrames;
       this.absMin = opts.absMin == null ? 0.004 : opts.absMin;
+      // 停顿到 earlyMs 就先把这句交出去提前转写，不等 maxSilenceMs；0 表示不用
+      this.earlyMs = opts.earlyMs || 0;
+      this.onEarly = opts.onEarly || (() => {});
+      this.earlySeq = 0;
+      this.earlyToken = 0; // 当前有效的快照编号；之后又出声就作废
       this.noiseFloor = opts.initialNoise == null ? 0.002 : opts.initialNoise;
 
       this.pending = new Float32Array(0);
@@ -137,6 +142,22 @@
       return this._finish(this._trimmedLength());
     }
 
+    // 正在说的这句最近 ms 毫秒的声音；没在说话时返回 null
+    tail(ms) {
+      if (!this.inSpeech || !this.frames.length) return null;
+      const used = this.frames.slice(-Math.ceil(ms / FRAME_MS));
+      return concat(used, used.length * this.frameSize);
+    }
+
+    _emitEarly() {
+      const silentMs = this.silenceFrames * FRAME_MS;
+      if (!this.earlyMs || this.earlyToken || silentMs < this.earlyMs || silentMs >= this.maxSilenceMs) return;
+      if (!this.continuation && this.speechFrames * FRAME_MS < this.minSpeechMs) return;
+      this.earlyToken = ++this.earlySeq;
+      const used = this.frames.slice(0, this._trimmedLength());
+      this.onEarly({ token: this.earlyToken, samples: concat(used, used.length * this.frameSize), sampleRate: this.sampleRate });
+    }
+
     // 尾部静音只留 200ms
     _trimmedLength() {
       const keepTail = Math.round(200 / FRAME_MS);
@@ -181,8 +202,10 @@
       if (voiced) {
         this.speechFrames++;
         this.silenceFrames = 0;
+        this.earlyToken = 0;
       } else {
         this.silenceFrames++;
+        this._emitEarly();
       }
 
       if (this.silenceFrames * FRAME_MS >= this.maxSilenceMs) {
@@ -219,6 +242,8 @@
       const dropped = (this.frames.length - used.length) * this.frameSize;
       const speechMs = this.speechFrames * FRAME_MS;
       const continuation = this.continuation;
+      const earlyToken = forced ? 0 : this.earlyToken;
+      this.earlyToken = 0;
       this.inSpeech = false;
       this.continuation = false;
       this.frames = [];
@@ -236,6 +261,7 @@
         sampleRate: this.sampleRate,
         durationMs: Math.round((samples.length / this.sampleRate) * 1000),
         speechMs,
+        earlyToken, // 和提前转写的快照内容相同时是它的编号，否则为 0
         // 片段结尾到"现在"隔了多久：Date.now() - lagMs - durationMs 就是这句的开始时间
         lagMs: Math.round(((dropped + this.unread) / this.sampleRate) * 1000),
       };

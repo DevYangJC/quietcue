@@ -1,12 +1,14 @@
-# QuietCue · 隐形悬浮提词器
+# QuietCue · 悬浮提词器
 
-一个只有你自己能看到的置顶悬浮窗（macOS / Windows）：
+一个置顶悬浮窗（macOS / Windows）：
 
-- **防录屏**：共享屏幕、录屏、截图时，对方看不到这个窗口。
+- **防录屏**：共享屏幕、录屏、截图时尽量不出现这个窗口。**不保证所有系统和会议软件都有效**，尤其是 macOS，见[防录屏效果](#防录屏效果)。
 - **实时转写**：同时听系统声音（对方）和麦克风（你），自动断句后转成文字。
 - **AI 回答建议**：对方问完问题，自动用 DeepSeek 生成一段能直接照着说的回答；也能手动生成或打字提问。
 - **背景资料**：导入简历、项目文档、准备好的问答（txt / md / docx / pdf），AI 回答时优先依据资料内容，资料里没有的数字和经历不会乱编。
-- **提词稿**：粘贴讲稿或直接拖入 txt / md / docx / pdf 文件，自动滚动，第一行对准视线引导带。
+- **截图提问**：截下当前屏幕，连同问题一起发给 AI。
+- **提词稿**：粘贴讲稿或直接拖入 txt / md / docx / pdf 文件，匀速滚动，或者跟着你说话的进度滚动。
+- **会话记录**：对话和回答自动存在本机，可以生成总结、导出 Markdown。
 
 只需要**一个 DeepSeek API Key**：语音转写用 DeepSeek 的语音识别接口（`/v1/tools/asr`），回答用 `deepseek-flash`。
 
@@ -42,7 +44,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 ## 第一次使用
 
 1. 打开后窗口在屏幕右上角，会显示四步引导：填 DeepSeek API Key（[platform.deepseek.com](https://platform.deepseek.com) 获取）→ 打开权限 → 试音 → 使用须知。前三步可以跳过，使用须知要勾选确认后才能开始。以后想再看，点 设置 → 最下面的"重新查看引导"。
-2. 可选：准备"背景资料"，AI 回答会优先参考。可以直接粘贴，也可以点 **导入文件** 选择简历、项目文档（txt / md / docx / pdf，可多选），或者把文件拖到设置页。导入的内容带着文件名接在已有资料后面，可以随时删改。只有前 3 万字会发给 AI，超出时字数会变色提醒。
+2. 可选：准备"背景资料"，AI 回答会优先参考。可以直接粘贴，也可以点 **导入文件** 选择简历、项目文档（txt / md / docx / pdf，可多选），或者把文件拖到设置页。导入的内容带着文件名接在已有资料后面，可以随时删改。只有前 3 万字会发给 AI，超出时字数会变色提醒。不同公司、不同会议可以各建一套"背景资料方案"，在设置页或助手页切换。
 3. 回到 **助手** 页，点 **开始监听**。没填 Key 时不会开始，会直接带你去填。
 
 试音只在本机看音量，不上传声音，离开那一步就停止采集。
@@ -52,6 +54,21 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 - 手动生成或打字提问的回答还没写完时，对方又提问也不会打断它：新回答先在后台生成，等这条写完 4 秒后再切过去。
 - 回答从第一句开始显示，生成过程中不自动滚动；下面还有内容时会出现"下面还有"，点它往下翻。
 - 窗口最小可以缩到 320×260，太矮时会收起转写区。
+
+### 会话记录
+
+- 监听或提问后，对话和 AI 回答自动存到本机，在 **记录** 页查看。录音不保存。
+- 点"生成总结"会把这场对话的文字发给 DeepSeek，整理出概要、结论和待办。总结可能有错，重要内容请核对。
+- "清空"、重新打开应用，或停了 30 分钟以上再开始监听，都会另开一场。
+- 文件没有加密，存在 macOS 的 `~/Library/Application Support/QuietCue/sessions`、Windows 的 `%APPDATA%\QuietCue\sessions`。从 1.1 升级上来的默认不保存，新安装的默认保存。不想保存就到 设置 → 回答 关掉"保存对话记录"，已有的要在记录页逐条删除。
+
+### 截图提问
+
+点"截图提问"或按快捷键，会截下**鼠标所在的整块屏幕**发给 DeepSeek，输入框里有字就当作问题。截图只在内存里，不存文件；屏幕上有别的敏感内容时先关掉。`deepseek-v4-pro` 不能看图，这时会自动改用 `deepseek-flash`。
+
+### 跟着说话滚动
+
+在 **提词** 页打开"跟随"再点"开始跟随"，讲稿会滚到你念到的那句，念过的字变暗。允许漏字、说错和临场发挥；自己滚动后会从新位置接着跟。位置会比说话慢一两秒。离开提词页或隐藏窗口时会停止跟随，不再上传声音。
 
 ### macOS 权限
 
@@ -70,8 +87,9 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 | 系统 | 效果 |
 | --- | --- |
-| Windows 10 2004 及以上 | 系统级排除：共享屏幕、录屏、截图里都不会出现本窗口 |
-| macOS | 在 macOS 26.6 上实测：用系统录屏接口截整屏、截单个窗口，都看不到本窗口。但 Electron 官方文档提醒过，部分使用新录屏接口（ScreenCaptureKit）的应用可能仍会拍到 |
+| Windows 10 2004 及以上 | 由系统把本窗口排除在共享屏幕、录屏、截图之外 |
+| macOS | 在 macOS 26.6 上实测：用系统录屏接口截整屏、截单个窗口，都看不到本窗口。但[苹果开发者论坛](https://developer.apple.com/forums/thread/792152)有人反馈，从 macOS 15.4 起，用新录屏接口（ScreenCaptureKit）的软件仍会拍到这类窗口，所以**不能当作可靠的隐藏手段** |
+| 任何系统 | 挡不住用手机、相机对着屏幕拍 |
 
 **正式使用前，务必自己验证一次**：用手机加入同一个会议，电脑共享屏幕，看手机上能不能看到悬浮窗。
 
@@ -94,6 +112,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 | 开始 / 停止监听 | ⌘ ⌥ L | Ctrl + Alt + L |
 | 向上 / 向下滚动 | ⌘ ⌥ ↑ / ↓ | Ctrl + Alt + PageUp / PageDown |
 | 提词滚动 开 / 停 | ⌘ ⌥ P | Ctrl + Alt + P |
+| 截图提问 | ⌘ ⌥ S | Ctrl + Alt + S |
 | 取消正在生成的回答 | Esc（窗口有焦点时） | Esc |
 
 全局快捷键会在所有应用里生效。和其他软件冲突的话，可以在 设置 → 快捷键 里修改或清空。
@@ -106,10 +125,14 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 按 DeepSeek 2026-12 的官方价格：
 
-- 语音转写：$0.116 / 小时音频（限时 5 折 $0.058）。只有检测到有人说话的片段才会上传，静音不计费。
+- 语音转写：$0.116 / 小时音频（限时 5 折 $0.058）。只有检测到有人说话的片段才会上传，静音不计费。为了更快回答，对方一停顿就会先把这句传一次；接着往下说时会重传，对方连续说话时上传量可能到说话时长的 3 倍左右，费用按上传量算。你自己说的话不会重传。
+- 语音跟随：每 1.5 秒上传最近 4 秒的声音，按上传时长计费，大约是普通转写的 3 倍。
+- 截图提问：每张图最多约 1000 token。
 - 回答：`deepseek-flash` 每次几百 token，一场一小时的会议通常不到 ¥1。背景资料每次都会一起发送，资料越长每次花费越多、回答也越慢，建议精简到几千字。
 
 也可以在设置里把转写换成其他 OpenAI 兼容接口，比如硅基流动的 `FunAudioLLM/SenseVoiceSmall`（Base URL `https://api.siliconflow.cn/v1`）。
+
+想要边说边出字，可以换成"阿里云百炼实时转写"：在百炼控制台拿到业务空间 ID 和 API Key，接口地址填 `wss://业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`。监听期间声音会持续上传，包括静音，费用以阿里云为准。DeepSeek 的语音识别目前不支持这种方式。
 
 ---
 
@@ -135,6 +158,8 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 **模型名报错**：DeepSeek 的模型名会更新，在 设置 → 模型 里改成官方文档里的新名字。
 
+**怎么更新**：启动时会到 GitHub 看有没有新版本，不会自动下载，可以在 设置 → 更新 里关掉。Windows 安装版点一下就能下载并更新；Windows 便携版和没有签名的 macOS 版会打开下载页，要自己下载替换。
+
 ---
 
 ## 使用须知
@@ -151,9 +176,10 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 src/
   main.js              主进程：悬浮窗、防录屏、快捷键、托盘、权限、DeepSeek / 转写接口
   preload.js           安全桥接（contextIsolation + sandbox）
-  renderer/            界面：助手 / 提词 / 设置；audio.js 采集；capture-worklet.js 混音；answer-policy.js 回答切换规则
+  renderer/            界面：助手 / 提词 / 记录 / 设置；audio.js 采集；capture-worklet.js 混音；answer-policy.js 回答切换规则
   lib/                 断句 VAD、WAV 编码、文本处理、SSE 解析、提示词（Node 和页面共用）
                        extract.js：导入文件转文字（txt / md / docx / pdf，只在主进程用）
+                       sessions.js 会话记录；profiles.js 多套资料；follow.js 语音跟随定位；asr-stream.js 实时转写；update.js 版本比较
 test/
   lib.test.js          单元测试
   answer-policy.test.js 回答切换规则的单元测试
@@ -161,6 +187,7 @@ test/
   e2e-answers.js       端到端测试：隐藏窗口里跑真实界面，检查回答的暂存和切换、转写重试、设置实时生效
   e2e-mock.js          端到端测试：模拟 DeepSeek 接口，用 say 合成语音喂进应用（仅 macOS）
   e2e-import.js        端到端测试：往设置页拖入 PDF / Word，检查导入和保存
+  e2e-features.js      端到端测试：记录、总结、资料切换、截图提问、实时转写、语音跟随（仅 macOS）
 ```
 
 ```bash
@@ -168,6 +195,7 @@ npm test                      # 单元测试
 node test/e2e-answers.js      # 端到端测试：回答切换等界面逻辑（不联网、不用麦克风，约 15 秒）
 node test/e2e-mock.js         # 端到端测试：转写和回答
 node test/e2e-import.js       # 端到端测试：导入背景资料
+npm run test:e2e              # 端到端测试：其余功能，各部分同时跑
 npm run dist:mac              # 打包 macOS（Apple 芯片 arm64）
 npm run dist:mac:x64          # 打包 macOS（Intel x64）
 npm run dist:win              # 打包 Windows（x64，可以在 Mac 上交叉打包）
@@ -178,6 +206,19 @@ npm run dist:win              # 打包 Windows（x64，可以在 Mac 上交叉�
 ```bash
 export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/
 ```
+
+### 签名和发布
+
+`npm run dist:mac` 打的包没有正式签名。加入 Apple Developer Program 后，在钥匙串装好 "Developer ID Application" 证书，再打签名并公证的包：
+
+```bash
+APPLE_ID=你的账号 APPLE_APP_SPECIFIC_PASSWORD=App专用密码 APPLE_TEAM_ID=团队编号 npm run dist:mac:signed
+```
+
+发布新版本时先改 `package.json` 的版本号，GitHub 标签用 `v版本号`。除了安装包，还要把 `dist` 里的这些文件一起传到 Release，应用内更新才能用：
+
+- Windows：`latest.yml`、`QuietCue-Setup.exe.blockmap`
+- macOS（签名版）：`latest-mac.yml`、`QuietCue-mac-arm64.zip`、`QuietCue-mac-arm64.zip.blockmap`
 
 调试用的环境变量：`QC_NO_PROTECT=1` 关闭防录屏，`QC_DEMO=1` 载入演示数据（这两个只在源码运行时生效，打包后的应用会忽略），`QC_USER_DATA=目录` 使用独立的设置目录。
 

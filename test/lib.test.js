@@ -6,7 +6,7 @@ const { Segmenter, Downsampler } = require('../src/lib/segmenter');
 const { encodeWav } = require('../src/lib/wav');
 const { cleanTranscript, isNoise, isQuestion, similarity, isEcho } = require('../src/lib/text');
 const { createSSEParser } = require('../src/lib/sse');
-const { buildMessages } = require('../src/lib/prompt');
+const { buildMessages, buildSummaryMessages } = require('../src/lib/prompt');
 
 const SR = 16000;
 
@@ -320,4 +320,49 @@ test('buildMessages 带上背景资料、说话人标签和用户提问', () => 
   assert.match(msgs[1].content, /对方：你们的报价是多少？/);
   assert.match(msgs[1].content, /我：我先确认一下/);
   assert.match(msgs[1].content, /【用户这次想问的】\n怎么回应比较好/);
+});
+
+// 和界面里一样的参数：停顿 300ms 先交快照，700ms 断句
+function runEarly(...parts) {
+  const early = [];
+  const segs = [];
+  const seg = new Segmenter({ sampleRate: SR, maxSilenceMs: 700, earlyMs: 300, onEarly: (s) => early.push(s), onSegment: (s) => segs.push(s) });
+  const audio = join(...parts);
+  for (let i = 0; i < audio.length; i += 1600) segs.push(...(seg.push(audio.subarray(i, i + 1600)) || []));
+  return { early, segs: segs.filter(Boolean), seg };
+}
+
+test('提前快照：说完后的片段和快照内容相同，编号对得上', () => {
+  const { early, segs } = runEarly(silence(0.5), speech(1.2), silence(1.2));
+  assert.equal(early.length, 1);
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].earlyToken, early[0].token);
+  assert.deepEqual(segs[0].samples, early[0].samples);
+});
+
+test('提前快照：停一下又接着说，旧快照作废，只认最后一份', () => {
+  const { early, segs } = runEarly(silence(0.5), speech(1), silence(0.45), speech(1), silence(1.2));
+  assert.equal(early.length, 2);
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].earlyToken, early[1].token);
+  assert.ok(segs[0].samples.length > early[0].samples.length);
+});
+
+test('Segmenter tail：说话时给最近一段，没说话时为 null', () => {
+  const talking = runEarly(silence(0.5), speech(2)).seg;
+  assert.ok(Math.abs(talking.tail(1000).length - SR) <= SR * 0.05);
+  assert.equal(runEarly(silence(1)).seg.tail(1000), null);
+});
+
+test('buildMessages 带截图时用图文格式，问题放在文字里', () => {
+  const [, user] = buildMessages({ extra: '图里是什么', image: 'data:image/jpeg;base64,AA' });
+  assert.deepEqual(user.content.map((c) => c.type), ['text', 'image_url']);
+  assert.match(user.content[0].text, /图里是什么/);
+  assert.equal(user.content[1].image_url.url, 'data:image/jpeg;base64,AA');
+});
+
+test('buildSummaryMessages 带上双方的话', () => {
+  const [system, user] = buildSummaryMessages({ lines: [{ who: 'them', ts: 1, text: '周五能上线吗' }, { who: 'me', ts: 2, text: '可以' }] });
+  assert.match(system.content, /待办/);
+  assert.match(user.content, /对方.*周五能上线吗[\s\S]*我.*可以/);
 });
